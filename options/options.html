@@ -1,0 +1,108 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Academic Journal Assistant Options</title>
+    <link rel="stylesheet" href="options.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>学术论文助手</h1>
+        <p>自动整理期刊推送邮件，并生成每日 HTML 简报。</p>
+      </header>
+
+      <form id="settings-form">
+        <section>
+          <h2>整理</h2>
+          <label><input id="autoOrganizeEnabled" type="checkbox"> 启用自动整理</label>
+          <label>监听范围
+            <select id="monitorScope">
+              <option value="inbox">仅 Inbox</option>
+              <option value="all">所有文件夹</option>
+            </select>
+          </label>
+          <label>根文件夹名称 <input id="rootFolderName" type="text"></label>
+          <label>分类阈值 <input id="classificationThreshold" type="number" min="0" max="1" step="0.01"></label>
+          <label><input id="autoCreateRules" type="checkbox"> 自动创建来源规则</label>
+          <label><input id="autoCopyMessages" type="checkbox"> 自动复制邮件到期刊文件夹</label>
+          <label><input id="markAsUnread" type="checkbox"> 整理后保持未读</label>
+          <label><input id="addTag" type="checkbox"> 添加标签</label>
+          <label><input id="createJournalTags" type="checkbox"> 创建期刊专属标签</label>
+          <label><input id="flagged" type="checkbox"> 星标</label>
+          <label>最多保留处理记录 <input id="maxProcessedMessageRecords" type="number" min="100" max="50000" step="100"></label>
+          <p class="note">当前 MailExtension API 不支持修改邮件 priority，MVP 不提供重要程度修改。</p>
+        </section>
+
+        <section>
+          <h2>每日简报</h2>
+          <label>简报时间 <input id="digestTime" type="time"></label>
+          <label>简报文件夹名称 <input id="digestFolderName" type="text"></label>
+          <label>简报目标文件夹
+            <select id="digestTargetFolderId"></select>
+          </label>
+          <label><input id="generateEmptyDigest" type="checkbox"> 无内容时仍生成空简报</label>
+          <button id="run-digest" type="button">立即生成昨日简报</button>
+        </section>
+
+        <section>
+          <h2>AI 与隐私</h2>
+          <label>Provider
+            <select id="aiProvider">
+              <option value="mock">mock</option>
+              <option value="openai-compatible">DeepSeek / openai-compatible</option>
+            </select>
+          </label>
+          <label>API Base URL <input id="aiBaseUrl" type="url" placeholder="https://api.deepseek.com"></label>
+          <label>Model <input id="aiModel" type="text" placeholder="deepseek-v4-flash 或 deepseek-v4-pro"></label>
+          <label>API Key <input id="aiApiKey" type="password"></label>
+          <label><input id="allowRemoteAI" type="checkbox"> 允许远程 AI 调用</label>
+          <label><input id="allowBodySnippetForAI" type="checkbox"> 允许发送正文片段</label>
+          <label>AI 批量分类数量 <input id="aiBatchSize" type="number" min="1" max="50" step="1"></label>
+          <label>每封邮件最多发送字符数 <input id="maxCharsPerEmail" type="number" min="300" step="100"></label>
+          <p class="note">当前 manifest 只授权 DeepSeek 域名。勾选远程 AI 后，扫描文件夹会把无已有规则且不在黑名单中的邮件按批次发送到 DeepSeek `/chat/completions`。默认不发送正文片段。</p>
+        </section>
+
+        <section>
+          <h2>用户画像</h2>
+          <label>兴趣描述 <textarea id="interestsText" rows="4"></textarea></label>
+          <label>正向关键词，每行一个 <textarea id="positiveKeywords" rows="4"></textarea></label>
+          <label>负向关键词，每行一个 <textarea id="negativeKeywords" rows="3"></textarea></label>
+          <label>偏好论文类型
+            <select id="preferredPaperTypes" multiple size="5">
+              <option value="review">review</option>
+              <option value="dataset">dataset</option>
+              <option value="benchmark">benchmark</option>
+              <option value="method">method</option>
+              <option value="application">application</option>
+            </select>
+          </label>
+        </section>
+
+        <div class="actions">
+          <button type="submit">保存设置</button>
+          <span id="status" role="status"></span>
+        </div>
+      </form>
+
+      <section>
+        <div class="section-heading">
+          <h2>规则管理</h2>
+          <span id="rules-count" class="note"></span>
+        </div>
+        <div id="rules"></div>
+      </section>
+
+      <section>
+        <h2>黑名单</h2>
+        <div id="blacklist"></div>
+      </section>
+
+      <section>
+        <h2>待确认</h2>
+        <div id="pending"></div>
+      </section>
+    </main>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

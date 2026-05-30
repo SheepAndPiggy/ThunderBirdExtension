@@ -1,0 +1,65 @@
+.popup-page {
+  box-sizing: border-box;
+  color: #202124;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  min-width: 320px;
+  padding: 14px;
+}
+
+h1 {
+  font-size: 17px;
+  margin: 0 0 12px;
+}
+
+dl {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, 1fr);
+  margin: 0 0 12px;
+}
+
+dl div {
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 8px;
+}
+
+dt {
+  color: #5f6368;
+}
+
+dd {
+  font-size: 20px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+button {
+  background: #0b57d0;
+  border: 0;
+  border-radius: 4px;
+  color: #fff;
+  cursor: pointer;
+  font: inherit;
+  padding: 7px 10px;
+}
+
+button.danger {
+  background: #a4000f;
+}
+
+.error {
+  color: #a4000f;
+  margin: 0 0 10px;
+}
+
+#status {
+  color: #5f6368;
+  margin: 10px 0 0;
+}

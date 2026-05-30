@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Academic Journal Assistant</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <section class="popup-page">
+      <h1>学术论文助手</h1>
+      <dl>
+        <div><dt>已处理</dt><dd id="processed">0</dd></div>
+        <div><dt>已复制</dt><dd id="copied">0</dd></div>
+        <div><dt>待确认</dt><dd id="pending">0</dd></div>
+        <div><dt>简报</dt><dd id="digestGenerated">0</dd></div>
+      </dl>
+      <p id="lastError" class="error"></p>
+      <div class="actions">
+        <button id="open-options" type="button">打开设置</button>
+        <button id="scan-folder" type="button">扫描当前文件夹</button>
+        <button id="cancel-scan" class="danger" type="button" hidden>中断扫描</button>
+        <button id="run-digest" type="button">生成简报</button>
+      </div>
+      <p id="status"></p>
+    </section>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

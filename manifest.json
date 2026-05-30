@@ -1,0 +1,49 @@
+{
+  "manifest_version": 2,
+  "name": "Academic Journal Assistant",
+  "description": "整理期刊推送邮件并生成每日学术论文简报的 Thunderbird MailExtension MVP。",
+  "version": "0.1.0",
+  "author": "Dan",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "academic-journal-assistant@yoursite.com",
+      "strict_min_version": "128.0"
+    }
+  },
+  "background": {
+    "page": "background/background.html"
+  },
+  "browser_action": {
+    "default_popup": "mainPopup/popup.html",
+    "default_title": "Academic Journal Assistant",
+    "default_icon": "images/internet-32px.png"
+  },
+  "message_display_action": {
+    "default_popup": "messagePopup/popup.html",
+    "default_title": "Academic Details",
+    "default_icon": "images/internet-32px.png"
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "permissions": [
+    "accountsRead",
+    "accountsFolders",
+    "alarms",
+    "menus",
+    "messagesRead",
+    "messagesMove",
+    "messagesUpdate",
+    "messagesTags",
+    "messagesImport",
+    "notifications",
+    "storage",
+    "https://api.deepseek.com/*"
+  ],
+  "icons": {
+    "64": "images/internet.png",
+    "32": "images/internet-32px.png",
+    "16": "images/internet-16px.png"
+  }
+}

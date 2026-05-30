@@ -1,0 +1,23 @@
+.grid-container {
+    display: grid;
+    grid-template-columns: 1fr 6fr;
+    min-width: 480px;
+    max-width: 760px;
+}
+
+.header {
+    font-weight: bold
+}
+
+.grid-container div {
+    margin: 1ex;
+}
+
+.content {
+    overflow-wrap: anywhere;
+}
+
+.status {
+    color: #a4000f;
+    grid-column: 1 / -1;
+}
