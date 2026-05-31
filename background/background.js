@@ -1,4 +1,13 @@
-import { buildStatsFromProcessedMessages, getReconciledState, getSettings, getState, updateScanJob, updateStats } from "../shared/storage.js";
+import {
+  buildStatsFromProcessedMessages,
+  getReconciledState,
+  getSettings,
+  getState,
+  recordProcessedMessage,
+  updateDigestJob,
+  updateScanJob,
+  updateStats
+} from "../shared/storage.js";
 import { collectFolderMessages, collectMessageList } from "../services/messageLists.js";
 import { processMessagesWithBatchAI, shouldUseBatchAI } from "../services/batchClassifier.js";
 import {
@@ -7,7 +16,8 @@ import {
   markMessageAsJournal,
   processIncomingMessage,
   reclassifyMessage,
-  createRuleFromPendingItem
+  createRuleFromPendingItem,
+  applyRule
 } from "../services/organizer.js";
 import { nextDigestDelayMinutes, runDailyDigest } from "../services/digest.js";
 
@@ -133,8 +143,16 @@ async function handleAlarm(alarm) {
   if (alarm.name !== DIGEST_ALARM) {
     return;
   }
+  const settings = await getSettings();
+  const state = await getState();
+  if (!shouldRunScheduledDigest(settings, state)) {
+    return;
+  }
   try {
-    await runDailyDigest(await getSettings());
+    await runDailyDigest(settings);
+    await updateStats({
+      lastScheduledDigestAt: new Date().toISOString()
+    });
   } catch (error) {
     console.error("Failed to generate daily digest", error);
     await updateStats({ lastError: error.message || String(error) });
@@ -146,13 +164,16 @@ function handleRuntimeMessage(message) {
     return getReconciledState();
   }
   if (message?.type === "run-digest-now") {
-    return getSettings().then((settings) => runDailyDigest(settings));
+    return runDigestJob(message.jobId, message.targetDate);
   }
   if (message?.type === "scan-current-folder") {
     return scanCurrentFolder(message.tabId, message.jobId);
   }
   if (message?.type === "cancel-scan") {
     return cancelScan(message.jobId);
+  }
+  if (message?.type === "cancel-digest") {
+    return cancelDigest(message.jobId);
   }
   if (message?.type === "accept-pending") {
     return acceptPending(message.pendingKey);
@@ -161,6 +182,33 @@ function handleRuntimeMessage(message) {
     return scheduleDigestAlarm().then(() => ({ ok: true }));
   }
   return undefined;
+}
+
+async function runDigestJob(jobId = `digest-${Date.now()}`, targetDateValue = "") {
+  const settings = await getSettings();
+  const targetDate = parseDigestTargetDate(targetDateValue);
+  await updateDigestJob(jobId, {
+    status: "running",
+    phase: "prepare",
+    targetDate: targetDateValue || "",
+    processed: 0,
+    total: 0,
+    cancelRequested: false
+  });
+  try {
+    const result = await runDailyDigest(settings, targetDate, (progress) => handleDigestProgress(jobId, progress));
+    await updateDigestJob(jobId, {
+      ...result,
+      status: result.cancelled ? "cancelled" : "completed"
+    });
+    return result;
+  } catch (error) {
+    await updateDigestJob(jobId, {
+      status: "failed",
+      error: error.message || String(error)
+    });
+    throw error;
+  }
 }
 
 async function scanCurrentFolder(tabId, jobId = `scan-${Date.now()}`) {
@@ -261,6 +309,32 @@ async function cancelScan(jobId) {
   return { ok: true };
 }
 
+async function handleDigestProgress(jobId, progress) {
+  const state = await getState();
+  const existing = state.digestJobs?.[jobId];
+  if (existing?.cancelRequested) {
+    return { cancelled: true };
+  }
+  if (progress.checkCancel) {
+    return { cancelled: false };
+  }
+  return updateDigestJob(jobId, {
+    status: "running",
+    ...progress
+  });
+}
+
+async function cancelDigest(jobId) {
+  if (!jobId) {
+    throw new Error("Missing digest job id.");
+  }
+  await updateDigestJob(jobId, {
+    cancelRequested: true,
+    status: "cancelling"
+  });
+  return { ok: true };
+}
+
 async function acceptPending(pendingKey) {
   if (!pendingKey) {
     throw new Error("Missing pending key.");
@@ -271,17 +345,41 @@ async function acceptPending(pendingKey) {
     throw new Error("Pending item not found.");
   }
 
-  const rule = await createRuleFromPendingItem(item, await getSettings());
-  const pendingConfirmations = { ...state.pendingConfirmations };
+  const settings = await getSettings();
+  const rule = await createRuleFromPendingItem(item, settings);
+  let applied = { copied: false };
+  let messageHeader = null;
+  try {
+    messageHeader = await messenger.messages.get(item.messageId);
+    applied = await applyRule(messageHeader, messageHeader.folder || item.sourceFolder, rule, settings);
+    await recordProcessedMessage(messageHeader, {
+      status: applied.copyError ? "copy-failed" : "accepted-pending",
+      sourceKey: item.sourceKey,
+      journalName: rule.journalName,
+      copied: applied.copied,
+      targetFolderId: applied.targetFolderId,
+      pending: false
+    });
+  } catch (error) {
+    console.warn("Pending item was accepted, but the original message could not be updated/copied.", {
+      pendingKey,
+      messageId: item.messageId,
+      error
+    });
+    await updateStats({ lastError: error.message || String(error) });
+  }
+
+  const latestState = await getState();
+  const pendingConfirmations = { ...latestState.pendingConfirmations };
   delete pendingConfirmations[pendingKey];
   const stats = buildStatsFromProcessedMessages(
-    state.processedMessages,
-    state.stats,
+    latestState.processedMessages,
+    latestState.stats,
     new Date().toISOString(),
     pendingConfirmations
   );
   await messenger.storage.local.set({ pendingConfirmations, stats });
-  return { ok: true, rule };
+  return { ok: true, rule, copied: applied.copied, targetFolderId: applied.targetFolderId, messageFound: Boolean(messageHeader) };
 }
 
 async function getCurrentFolder(tabId) {
@@ -305,8 +403,56 @@ async function getCurrentFolder(tabId) {
 function isInboxFolder(folder) {
   const value = [
     folder?.name,
+    folder?.path,
     folder?.type,
-    ...(folder?.specialUse || [])
+    ...normalizeSpecialUse(folder?.specialUse)
   ].join(" ").toLowerCase();
-  return value.includes("inbox");
+  return value.includes("inbox") || value.includes("收件箱");
+}
+
+function normalizeSpecialUse(specialUse) {
+  if (Array.isArray(specialUse)) {
+    return specialUse;
+  }
+  return specialUse ? [specialUse] : [];
+}
+
+function shouldRunScheduledDigest(settings, state) {
+  const intervalDays = Math.max(
+    1,
+    Math.min(Number(settings.digestScheduleIntervalDays || settings.digestPeriodDays) || 1, 30)
+  );
+  const lastRunAt = state.stats?.lastScheduledDigestAt;
+  if (!lastRunAt) {
+    return true;
+  }
+
+  const lastRun = new Date(lastRunAt);
+  if (Number.isNaN(lastRun.getTime())) {
+    return true;
+  }
+
+  const elapsedMs = Date.now() - lastRun.getTime();
+  const intervalMs = intervalDays * 24 * 60 * 60 * 1000;
+  return elapsedMs >= intervalMs - 60 * 1000;
+}
+
+function parseDigestTargetDate(value) {
+  if (!value) {
+    return undefined;
+  }
+  const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    throw new Error("指定简报日期格式无效，应为 YYYY-MM-DD。");
+  }
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  if (
+    Number.isNaN(date.getTime())
+    || date.getFullYear() !== Number(match[1])
+    || date.getMonth() !== Number(match[2]) - 1
+    || date.getDate() !== Number(match[3])
+  ) {
+    throw new Error("指定简报日期无效。");
+  }
+  return date;
 }

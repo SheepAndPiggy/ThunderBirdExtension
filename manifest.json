@@ -16,12 +16,12 @@
   "browser_action": {
     "default_popup": "mainPopup/popup.html",
     "default_title": "Academic Journal Assistant",
-    "default_icon": "images/internet-32px.png"
+    "default_icon": "images/icon-32.png"
   },
   "message_display_action": {
     "default_popup": "messagePopup/popup.html",
     "default_title": "Academic Details",
-    "default_icon": "images/internet-32px.png"
+    "default_icon": "images/icon-32.png"
   },
   "options_ui": {
     "page": "options/options.html",
@@ -42,8 +42,8 @@
     "https://api.deepseek.com/*"
   ],
   "icons": {
-    "64": "images/internet.png",
-    "32": "images/internet-32px.png",
-    "16": "images/internet-16px.png"
+    "64": "images/icon-64.png",
+    "32": "images/icon-32.png",
+    "16": "images/icon-16.png"
   }
 }

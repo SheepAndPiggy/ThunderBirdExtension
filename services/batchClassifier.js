@@ -1,5 +1,8 @@
 import { classifyWithHeuristics, deriveSourceKey } from "./classifier.js";
-import { classifyBatchWithOpenAICompatibleClient } from "./ai.js";
+import {
+  classifyBatchWithOpenAICompatibleClient,
+  reviewLowConfidenceWithOpenAICompatibleClient
+} from "./ai.js";
 import { buildMessageContext } from "./messageContent.js";
 import { listJournalFolderChoices } from "./folders.js";
 import {
@@ -8,7 +11,7 @@ import {
   rememberPendingClassification
 } from "./organizer.js";
 import { getState, recordProcessedMessage } from "../shared/storage.js";
-import { sanitizeFolderName, truncate } from "../shared/text.js";
+import { normalizeSpace, sanitizeFolderName, truncate } from "../shared/text.js";
 
 export async function processMessagesWithBatchAI(messages, sourceFolder, settings, onProgress = null) {
   const summary = {
@@ -47,26 +50,13 @@ export async function processMessagesWithBatchAI(messages, sourceFolder, setting
       }
 
       const existingRule = state.journalRules[source.sourceKey];
-      if (existingRule?.enabled) {
-        const applied = await applyRule(message, sourceFolder || message.folder, existingRule, settings);
-        const status = applied.copyError ? "copy-failed" : "rule-applied";
-        await recordProcessedMessage(message, {
-          status,
-          sourceKey: source.sourceKey,
-          journalName: existingRule.journalName,
-          copied: applied.copied,
-          targetFolderId: applied.targetFolderId
-        });
-        summary[status] += 1;
-        continue;
-      }
-
       const heuristic = classifyWithHeuristics(context);
       candidates.push({
         message,
         context,
         source,
-        heuristic
+        heuristic,
+        existingRule: existingRule?.enabled ? existingRule : null
       });
     } catch (error) {
       summary.failed += 1;
@@ -79,7 +69,6 @@ export async function processMessagesWithBatchAI(messages, sourceFolder, setting
     }
   }
 
-  const candidateGroups = groupCandidatesBySource(candidates);
   const batchSize = Math.max(1, Math.min(Number(settings.aiBatchSize) || 20, 50));
   const existingFolders = await listJournalFolderChoices(settings);
   const existingRules = Object.values(state.journalRules || {}).map((rule) => ({
@@ -89,31 +78,29 @@ export async function processMessagesWithBatchAI(messages, sourceFolder, setting
     enabled: rule.enabled
   }));
 
-  for (let index = 0; index < candidateGroups.length; index += batchSize) {
+  for (let index = 0; index < candidates.length; index += batchSize) {
     if (await shouldCancel(onProgress)) {
       summary.cancelled = true;
       break;
     }
 
-    const batch = candidateGroups.slice(index, index + batchSize);
+    const batch = candidates.slice(index, index + batchSize);
     summary["ai-batches"] += 1;
     let aiResponse;
     try {
       aiResponse = await classifyBatchWithOpenAICompatibleClient({
-        candidates: batch.map((group) => buildCandidateMetadata(group.representative, settings, group.items.length)),
+        candidates: batch.map((candidate) => buildCandidateMetadata(candidate, settings)),
         existingFolders,
         existingRules
       }, settings);
     } catch (error) {
       console.warn("Batch AI classification failed; falling back to local heuristic decisions.", error);
-      for (const group of batch) {
-        for (const candidate of group.items) {
-          if (await shouldCancel(onProgress)) {
-            summary.cancelled = true;
-            break;
-          }
-          await applyFallbackDecision(candidate, sourceFolder, settings, summary);
+      for (const candidate of batch) {
+        if (await shouldCancel(onProgress)) {
+          summary.cancelled = true;
+          break;
         }
+        await applyFallbackDecision(candidate, sourceFolder, settings, summary);
       }
       continue;
     }
@@ -124,7 +111,7 @@ export async function processMessagesWithBatchAI(messages, sourceFolder, setting
         scanned: messages.length,
         total: messages.length,
         batchesDone: Math.ceil((index + batch.length) / batchSize),
-        batchesTotal: Math.ceil(candidateGroups.length / batchSize)
+        batchesTotal: Math.ceil(candidates.length / batchSize)
       });
     }
   }
@@ -140,68 +127,60 @@ async function applyBatchDecisions(batch, decisions, existingFolders, sourceFold
   const byMessageId = new Map(decisions.map((decision) => [String(decision.messageId), decision]));
   const existingFolderIds = new Set(existingFolders.map((folder) => folder.folderId));
 
-  for (const group of batch) {
+  for (const candidate of batch) {
     try {
-      const decision = byMessageId.get(String(group.representative.message.id));
+      const decision = byMessageId.get(String(candidate.message.id));
       if (!decision) {
-        for (const candidate of group.items) {
-          await applyFallbackDecision(candidate, sourceFolder, settings, summary);
-        }
+        await applyFallbackDecision(candidate, sourceFolder, settings, summary);
         continue;
       }
 
-      const classification = normalizeDecision(group.representative, decision, existingFolderIds);
+      let classification = normalizeDecision(candidate, decision, existingFolderIds);
+      if (shouldReviewLowConfidence(classification, settings)) {
+        classification = await reviewLowConfidenceBatchDecision(candidate, classification, settings);
+      }
       if (!classification.isJournal) {
-        for (const candidate of group.items) {
-          await recordProcessedMessage(candidate.message, {
-            status: "ignored-ai",
-            sourceKey: classification.sourceKey,
-            journalName: classification.journalName
-          });
-          summary["ignored-ai"] += 1;
-        }
+        await recordProcessedMessage(candidate.message, {
+          status: "ignored-ai",
+          sourceKey: classification.sourceKey,
+          journalName: classification.journalName
+        });
+        summary["ignored-ai"] += 1;
         continue;
       }
 
       if (classification.confidence < settings.classificationThreshold) {
-        for (const candidate of group.items) {
-          await rememberPendingClassification(candidate.context, classification);
-          await recordProcessedMessage(candidate.message, {
-            status: "pending",
-            sourceKey: classification.sourceKey,
-            journalName: classification.journalName,
-            pending: true
-          });
-          summary.pending += 1;
-        }
+        await rememberPendingClassification(candidate.context, classification);
+        await recordProcessedMessage(candidate.message, {
+          status: "pending",
+          sourceKey: classification.sourceKey,
+          journalName: classification.journalName,
+          pending: true
+        });
+        summary.pending += 1;
         continue;
       }
 
-      const firstCandidate = group.items[0];
       const rule = await createOrUpdateRule({
-        messageHeader: firstCandidate.message,
-        sourceFolder: sourceFolder || firstCandidate.message.folder,
+        messageHeader: candidate.message,
+        sourceFolder: sourceFolder || candidate.message.folder,
         settings,
         classification
       });
 
-      for (const candidate of group.items) {
-        const applied = await applyRule(candidate.message, sourceFolder || candidate.message.folder, rule, settings);
-        const status = applied.copyError ? "copy-failed" : "created-rule";
-        await recordProcessedMessage(candidate.message, {
-          status,
-          sourceKey: classification.sourceKey,
-          journalName: rule.journalName,
-          copied: applied.copied,
-          targetFolderId: applied.targetFolderId
-        });
-        summary[status] += 1;
-      }
+      const applied = await applyRule(candidate.message, sourceFolder || candidate.message.folder, rule, settings);
+      const status = applied.copyError ? "copy-failed" : candidate.existingRule ? "rule-applied" : "created-rule";
+      await recordProcessedMessage(candidate.message, {
+        status,
+        sourceKey: classification.sourceKey,
+        journalName: rule.journalName,
+        copied: applied.copied,
+        targetFolderId: applied.targetFolderId
+      });
+      summary[status] += 1;
     } catch (error) {
-      console.warn("Failed to apply one AI batch decision; falling back for this source.", error);
-      for (const candidate of group.items) {
-        await applyFallbackDecision(candidate, sourceFolder, settings, summary);
-      }
+      console.warn("Failed to apply one AI batch decision; falling back for this message.", error);
+      await applyFallbackDecision(candidate, sourceFolder, settings, summary);
     }
   }
 }
@@ -225,14 +204,14 @@ async function applyFallbackDecision(candidate, sourceFolder, settings, summary)
     return;
   }
 
-  const rule = await createOrUpdateRule({
+  const rule = candidate.existingRule || (await createOrUpdateRule({
     messageHeader: candidate.message,
     sourceFolder: sourceFolder || candidate.message.folder,
     settings,
     classification
-  });
+  }));
   const applied = await applyRule(candidate.message, sourceFolder || candidate.message.folder, rule, settings);
-  const status = applied.copyError ? "copy-failed" : "created-rule";
+  const status = applied.copyError ? "copy-failed" : candidate.existingRule ? "rule-applied" : "created-rule";
   await recordProcessedMessage(candidate.message, {
     status,
     sourceKey: classification.sourceKey,
@@ -243,10 +222,9 @@ async function applyFallbackDecision(candidate, sourceFolder, settings, summary)
   summary[status] += 1;
 }
 
-function buildCandidateMetadata(candidate, settings, sampleCount = 1) {
+function buildCandidateMetadata(candidate, settings) {
   return {
     messageId: candidate.message.id,
-    sampleCount,
     subject: candidate.message.subject || "",
     author: candidate.message.author || "",
     date: candidate.message.date ? new Date(candidate.message.date).toISOString() : "",
@@ -255,6 +233,13 @@ function buildCandidateMetadata(candidate, settings, sampleCount = 1) {
     heuristicJournalName: candidate.heuristic.journalName,
     heuristicConfidence: candidate.heuristic.confidence,
     heuristicReason: candidate.heuristic.reason,
+    existingRule: candidate.existingRule ? {
+      sourceKey: candidate.existingRule.sourceKey,
+      journalName: candidate.existingRule.journalName,
+      folderId: candidate.existingRule.folderId,
+      confidence: candidate.existingRule.confidence,
+      reason: candidate.existingRule.reason
+    } : null,
     headersSummary: candidate.context.headersSummary,
     textExcerpt: settings.allowBodySnippetForAI ? truncate(candidate.context.textExcerpt, 900) : ""
   };
@@ -279,10 +264,68 @@ function normalizeDecision(candidate, decision, existingFolderIds) {
     sourceKey: candidate.source.sourceKey,
     sourceType: candidate.source.sourceType,
     reason: decision.reason || "AI 批量分类",
+    academicTags: normalizeAcademicTags(decision.topicTags || decision.academicTags || decision.tags || candidate.heuristic.academicTags),
+    importance: normalizeImportance(decision.importance, decision.confidence ?? candidate.heuristic.confidence),
+    importanceReason: decision.importanceReason || "",
     folderId: targetMode === "existing" ? target.folderId || "" : "",
     targetMode,
     createFolderName: targetMode === "create" ? journalName : ""
   };
+}
+
+async function reviewLowConfidenceBatchDecision(candidate, classification, settings) {
+  try {
+    const reviewed = await reviewLowConfidenceWithOpenAICompatibleClient(
+      candidate.context,
+      classification,
+      settings,
+      { existingRule: candidate.existingRule }
+    );
+    return {
+      ...classification,
+      isJournal: Boolean(reviewed.isJournal),
+      confidence: clampConfidence(reviewed.confidence),
+      journalName: sanitizeFolderName(reviewed.journalName || classification.journalName),
+      sourceKey: classification.sourceKey,
+      sourceType: classification.sourceType,
+      academicTags: normalizeAcademicTags(reviewed.topicTags || reviewed.academicTags || reviewed.tags || classification.academicTags),
+      importance: normalizeImportance(reviewed.importance, reviewed.confidence ?? classification.confidence),
+      importanceReason: reviewed.importanceReason || classification.importanceReason || "",
+      reason: reviewed.reason ? `AI 复核：${reviewed.reason}` : classification.reason
+    };
+  } catch (error) {
+    console.warn("Low-confidence AI batch review failed; keeping first-pass decision.", error);
+    return classification;
+  }
+}
+
+function shouldReviewLowConfidence(classification, settings) {
+  const threshold = Number(settings.classificationThreshold) || 0.62;
+  return classification.confidence < threshold
+    && classification.confidence >= Math.max(0, threshold - 0.2);
+}
+
+function normalizeAcademicTags(value) {
+  const raw = Array.isArray(value) ? value : String(value || "").split(/[,;，；]/);
+  return [...new Set(raw
+    .map((item) => normalizeSpace(item).replace(/^学术[:：]\s*/i, ""))
+    .filter((item) => item && item.length <= 32)
+    .slice(0, 5))];
+}
+
+function normalizeImportance(value, confidence = 0) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (["high", "medium", "low"].includes(normalized)) {
+    return normalized;
+  }
+  const score = Number(confidence) || 0;
+  if (score >= 0.82) {
+    return "high";
+  }
+  if (score >= 0.6) {
+    return "medium";
+  }
+  return "low";
 }
 
 function clampConfidence(value) {
@@ -291,26 +334,6 @@ function clampConfidence(value) {
     return 0;
   }
   return Math.max(0, Math.min(1, Number(number.toFixed(2))));
-}
-
-function groupCandidatesBySource(candidates) {
-  const groups = new Map();
-  for (const candidate of candidates) {
-    const key = candidate.source.sourceKey;
-    if (!groups.has(key)) {
-      groups.set(key, {
-        sourceKey: key,
-        representative: candidate,
-        items: []
-      });
-    }
-    const group = groups.get(key);
-    group.items.push(candidate);
-    if (candidate.heuristic.confidence > group.representative.heuristic.confidence) {
-      group.representative = candidate;
-    }
-  }
-  return [...groups.values()];
 }
 
 async function shouldCancel(onProgress) {

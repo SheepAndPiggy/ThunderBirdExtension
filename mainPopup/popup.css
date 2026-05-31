@@ -40,6 +40,21 @@ dd {
   gap: 8px;
 }
 
+.date-row {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 10px;
+}
+
+input[type="date"] {
+  border: 1px solid #c9d1d9;
+  border-radius: 4px;
+  box-sizing: border-box;
+  font: inherit;
+  padding: 6px 8px;
+  width: 100%;
+}
+
 button {
   background: #0b57d0;
   border: 0;

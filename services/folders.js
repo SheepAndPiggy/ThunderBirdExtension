@@ -1,13 +1,8 @@
 import { makeTagKey, sanitizeFolderName } from "../shared/text.js";
 
 export async function ensureJournalFolder(sourceFolder, settings, journalName) {
-  const account = sourceFolder
-    ? await findAccountForFolder(sourceFolder)
-    : (await messenger.accounts.list())[0];
-  if (!account) {
-    throw new Error("No Thunderbird account found.");
-  }
-  const root = await ensureFolderPath(account, [settings.rootFolderName || "学术论文"]);
+  const root = await ensureAcademicRoot(settings, sourceFolder);
+  const account = await findAccountForFolder(root);
   const journal = await ensureFolderPath(root, [sanitizeFolderName(journalName)]);
   return { account, root, journal };
 }
@@ -21,16 +16,13 @@ export async function ensureDigestFolder(settings) {
     }
   }
 
-  const accounts = await messenger.accounts.list();
-  const account = accounts[0];
-  if (!account) {
-    throw new Error("No Thunderbird account is available for digest import.");
-  }
+  const root = await ensureAcademicRoot(settings);
+  return ensureFolderPath(root, [settings.digestFolderName || "每日简报"]);
+}
 
-  return ensureFolderPath(account, [
-    settings.rootFolderName || "学术论文",
-    settings.digestFolderName || "每日简报"
-  ]);
+export async function ensureAcademicRoot(settings, sourceFolder = null) {
+  const parent = await resolveRootParent(settings, sourceFolder);
+  return ensureFolderPath(parent, [settings.rootFolderName || "学术论文"]);
 }
 
 export async function ensureFolderPath(destination, segments) {
@@ -72,17 +64,8 @@ export async function findAccountForFolder(folder) {
 }
 
 export async function listJournalFolders(settings) {
-  const accounts = await messenger.accounts.list();
-  const roots = [];
-
-  for (const account of accounts) {
-    const root = await findDirectChild(account, settings.rootFolderName || "学术论文");
-    if (root) {
-      roots.push(await messenger.folders.get(root.id, true));
-    }
-  }
-
-  return roots;
+  const root = await ensureAcademicRoot(settings);
+  return [await messenger.folders.get(root.id, true)];
 }
 
 export async function listJournalFolderChoices(settings) {
@@ -117,9 +100,41 @@ export async function ensureTag(label, color = "#2f7d32") {
   return key;
 }
 
-async function findDirectChild(destination, name) {
-  const subFolders = await messenger.folders.getSubFolders(destination, false);
-  return subFolders.find((folder) => folder.name === name);
+async function resolveRootParent(settings, sourceFolder) {
+  if (settings.rootParentFolderId) {
+    try {
+      return await messenger.folders.get(settings.rootParentFolderId, false);
+    } catch (error) {
+      console.warn("Configured root parent folder is unavailable, falling back to Local Folders.", error);
+    }
+  }
+
+  const accounts = await messenger.accounts.list();
+  const localAccount = accounts.find(isLocalFoldersAccount);
+  if (localAccount) {
+    return localAccount;
+  }
+
+  if (sourceFolder) {
+    return findAccountForFolder(sourceFolder);
+  }
+
+  if (accounts[0]) {
+    return accounts[0];
+  }
+
+  throw new Error("No Thunderbird account found.");
+}
+
+function isLocalFoldersAccount(account) {
+  const value = [
+    account?.id,
+    account?.name,
+    account?.type
+  ].join(" ").toLowerCase();
+  return account?.type === "none"
+    || value.includes("local folders")
+    || value.includes("本地文件夹");
 }
 
 async function createFolderOrFindExisting(parent, childName) {

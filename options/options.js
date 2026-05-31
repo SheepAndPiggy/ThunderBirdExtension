@@ -1,4 +1,11 @@
-import { buildStatsFromProcessedMessages, getState, setSettings, patchStorage } from "../shared/storage.js";
+import {
+  buildStatsFromProcessedMessages,
+  DEFAULT_AI_MODEL_ROUTING,
+  DEFAULT_SETTINGS,
+  getState,
+  setSettings,
+  patchStorage
+} from "../shared/storage.js";
 import { escapeHtml } from "../shared/text.js";
 
 let folderOptions = [];
@@ -6,14 +13,21 @@ let folderOptions = [];
 await init();
 
 async function init() {
-  folderOptions = await loadFolderOptions();
+  try {
+    folderOptions = await loadFolderOptions();
+  } catch (error) {
+    folderOptions = [];
+    console.warn("Unable to load folder options; settings page will still be usable.", error);
+  }
+
   await render();
-  document.getElementById("settings-form").addEventListener("submit", saveSettings);
-  document.getElementById("run-digest").addEventListener("click", runDigestNow);
-  document.getElementById("rules").addEventListener("click", handleRulesClick);
-  document.getElementById("rules").addEventListener("change", handleRulesChange);
-  document.getElementById("blacklist").addEventListener("click", handleBlacklistClick);
-  document.getElementById("pending").addEventListener("click", handlePendingClick);
+  addListener("settings-form", "submit", saveSettings);
+  addListener("run-digest", "click", runDigestNow);
+  addListener("restore-ai-routing", "click", restoreRecommendedAIRouting);
+  addListener("rules", "click", handleRulesClick);
+  addListener("rules", "change", handleRulesChange);
+  addListener("blacklist", "click", handleBlacklistClick);
+  addListener("pending", "click", handlePendingClick);
 }
 
 async function render() {
@@ -28,20 +42,28 @@ function fillSettings(settings) {
   setChecked("autoOrganizeEnabled", settings.autoOrganizeEnabled);
   setValue("monitorScope", settings.monitorScope);
   setValue("rootFolderName", settings.rootFolderName);
+  const rootParentSelect = document.getElementById("rootParentFolderId");
+  rootParentSelect.innerHTML = `<option value="">默认：Local Folders/本地文件夹</option>${renderFolderOptions(settings.rootParentFolderId)}`;
+  rootParentSelect.value = settings.rootParentFolderId || "";
   setValue("classificationThreshold", settings.classificationThreshold);
   setChecked("autoCreateRules", settings.autoCreateRules);
   setChecked("autoCopyMessages", settings.autoCopyMessages ?? settings.autoMoveMessages);
   setChecked("markAsUnread", settings.markAsUnread);
   setChecked("addTag", settings.addTag);
   setChecked("createJournalTags", settings.createJournalTags);
+  setChecked("createAcademicTopicTags", settings.createAcademicTopicTags);
+  setChecked("createImportanceTags", settings.createImportanceTags);
   setChecked("flagged", settings.flagged);
   setValue("maxProcessedMessageRecords", settings.maxProcessedMessageRecords);
   setValue("digestTime", settings.digestTime);
+  setValue("digestPeriodDays", settings.digestPeriodDays || 1);
+  setValue("digestScheduleIntervalDays", settings.digestScheduleIntervalDays || settings.digestPeriodDays || 1);
   setValue("digestFolderName", settings.digestFolderName);
   setChecked("generateEmptyDigest", settings.generateEmptyDigest);
   setValue("aiProvider", settings.aiProvider);
-  setValue("aiBaseUrl", settings.aiBaseUrl);
-  setValue("aiModel", settings.aiModel);
+  setValue("aiBaseUrl", settings.aiBaseUrl || DEFAULT_SETTINGS.aiBaseUrl);
+  setValue("aiModel", settings.aiModel || DEFAULT_AI_MODEL_ROUTING.default);
+  fillAIRouting(settings.aiModelRouting || {});
   setValue("aiApiKey", settings.aiApiKey);
   setChecked("allowRemoteAI", settings.allowRemoteAI);
   setChecked("allowBodySnippetForAI", settings.allowBodySnippetForAI);
@@ -59,88 +81,149 @@ function fillSettings(settings) {
 
 async function saveSettings(event) {
   event.preventDefault();
-  const settings = await setSettings({
-    autoOrganizeEnabled: getChecked("autoOrganizeEnabled"),
-    monitorScope: getValue("monitorScope"),
-    rootFolderName: getValue("rootFolderName"),
-    classificationThreshold: Number(getValue("classificationThreshold")),
-    autoCreateRules: getChecked("autoCreateRules"),
-    autoCopyMessages: getChecked("autoCopyMessages"),
-    autoMoveMessages: getChecked("autoCopyMessages"),
-    markAsUnread: getChecked("markAsUnread"),
-    addTag: getChecked("addTag"),
-    createJournalTags: getChecked("createJournalTags"),
-    flagged: getChecked("flagged"),
-    maxProcessedMessageRecords: clampNumber(getValue("maxProcessedMessageRecords"), 100, 50000, 5000),
-    digestTime: getValue("digestTime") || "08:00",
-    digestFolderName: getValue("digestFolderName") || "每日简报",
-    digestTargetFolderId: getValue("digestTargetFolderId"),
-    generateEmptyDigest: getChecked("generateEmptyDigest"),
-    aiProvider: getValue("aiProvider"),
-    aiBaseUrl: getValue("aiBaseUrl"),
-    aiModel: getValue("aiModel"),
-    aiApiKey: getValue("aiApiKey"),
-    allowRemoteAI: getChecked("allowRemoteAI"),
-    allowBodySnippetForAI: getChecked("allowBodySnippetForAI"),
-    aiBatchSize: clampNumber(getValue("aiBatchSize"), 1, 50, 20),
-    maxCharsPerEmail: Number(getValue("maxCharsPerEmail")) || 3000,
-    interestsText: getValue("interestsText"),
-    positiveKeywords: splitLines(getValue("positiveKeywords")),
-    negativeKeywords: splitLines(getValue("negativeKeywords")),
-    preferredPaperTypes: getMultiValue("preferredPaperTypes")
-  });
-  await messenger.runtime.sendMessage({ type: "reschedule-digest" });
-  setStatus(`已保存：${settings.updatedAt}`);
+  setStatus("正在保存...");
+  try {
+    const digestPeriodDays = clampNumber(getValue("digestPeriodDays"), 1, 30, 1);
+    const settings = await setSettings({
+      autoOrganizeEnabled: getChecked("autoOrganizeEnabled"),
+      monitorScope: getValue("monitorScope") || DEFAULT_SETTINGS.monitorScope,
+      rootParentFolderId: getValue("rootParentFolderId"),
+      rootFolderName: getValue("rootFolderName") || DEFAULT_SETTINGS.rootFolderName,
+      classificationThreshold: clampNumber(getValue("classificationThreshold"), 0, 1, DEFAULT_SETTINGS.classificationThreshold),
+      autoCreateRules: getChecked("autoCreateRules"),
+      autoCopyMessages: getChecked("autoCopyMessages"),
+      autoMoveMessages: getChecked("autoCopyMessages"),
+      markAsUnread: getChecked("markAsUnread"),
+      addTag: getChecked("addTag"),
+      createJournalTags: getChecked("createJournalTags"),
+      createAcademicTopicTags: getChecked("createAcademicTopicTags"),
+      createImportanceTags: getChecked("createImportanceTags"),
+      flagged: getChecked("flagged"),
+      maxProcessedMessageRecords: clampNumber(getValue("maxProcessedMessageRecords"), 100, 50000, 5000),
+      digestTime: getValue("digestTime") || "08:00",
+      digestPeriodDays,
+      digestScheduleIntervalDays: clampNumber(getValue("digestScheduleIntervalDays"), 1, 30, digestPeriodDays),
+      digestFolderName: getValue("digestFolderName") || "每日简报",
+      digestTargetFolderId: getValue("digestTargetFolderId"),
+      generateEmptyDigest: getChecked("generateEmptyDigest"),
+      aiProvider: getValue("aiProvider") || DEFAULT_SETTINGS.aiProvider,
+      aiBaseUrl: getValue("aiBaseUrl") || DEFAULT_SETTINGS.aiBaseUrl,
+      aiModel: getValue("aiModel") || DEFAULT_AI_MODEL_ROUTING.default,
+      aiModelRouting: readAIRouting(),
+      aiApiKey: getValue("aiApiKey"),
+      allowRemoteAI: getChecked("allowRemoteAI"),
+      allowBodySnippetForAI: getChecked("allowBodySnippetForAI"),
+      aiBatchSize: clampNumber(getValue("aiBatchSize"), 1, 50, 20),
+      maxCharsPerEmail: clampNumber(getValue("maxCharsPerEmail"), 300, 200000, 3000),
+      interestsText: getValue("interestsText"),
+      positiveKeywords: splitLines(getValue("positiveKeywords")),
+      negativeKeywords: splitLines(getValue("negativeKeywords")),
+      preferredPaperTypes: getMultiValue("preferredPaperTypes")
+    });
+    await messenger.runtime.sendMessage({ type: "reschedule-digest" });
+    setStatus(`已保存：${settings.updatedAt}`);
+  } catch (error) {
+    console.error("Failed to save settings", error);
+    setStatus(`保存失败：${error.message || error}`);
+  }
+}
+
+function fillAIRouting(routing) {
+  const merged = {
+    ...DEFAULT_AI_MODEL_ROUTING,
+    ...routing
+  };
+  for (const key of Object.keys(DEFAULT_AI_MODEL_ROUTING)) {
+    setValue(modelRouteElementId(key), merged[key] || "");
+  }
+}
+
+function readAIRouting() {
+  const routing = {};
+  for (const key of Object.keys(DEFAULT_AI_MODEL_ROUTING)) {
+    routing[key] = getValue(modelRouteElementId(key)) || DEFAULT_AI_MODEL_ROUTING[key];
+  }
+  return routing;
+}
+
+function restoreRecommendedAIRouting() {
+  setValue("aiModel", DEFAULT_AI_MODEL_ROUTING.default);
+  fillAIRouting(DEFAULT_AI_MODEL_ROUTING);
+  setStatus("已填入推荐模型路由，点击“保存设置”后生效");
+}
+
+function modelRouteElementId(key) {
+  return `aiModelRoute_${key}`;
+}
+
+function addListener(id, eventName, handler) {
+  const element = document.getElementById(id);
+  if (!element) {
+    console.warn(`Missing options element: ${id}`);
+    return;
+  }
+  element.addEventListener(eventName, handler);
 }
 
 function renderRules(rules) {
-  const entries = Object.values(rules || {}).sort((a, b) => {
-    if (a.enabled !== b.enabled) {
-      return a.enabled ? -1 : 1;
-    }
-    return String(a.journalName || a.sourceKey).localeCompare(String(b.journalName || b.sourceKey));
-  });
+  const entries = Object.values(rules || {});
+  const groups = groupRules(entries);
   const container = document.getElementById("rules");
-  document.getElementById("rules-count").textContent = entries.length ? `${entries.length} 条规则` : "";
+  document.getElementById("rules-count").textContent = entries.length
+    ? `${groups.length} 个期刊组 / ${entries.length} 个来源`
+    : "";
   if (!entries.length) {
     container.innerHTML = `<p class="empty">暂无规则。新期刊来源达到阈值后会自动出现在这里。</p>`;
     return;
   }
 
   container.innerHTML = `<div class="toolbar">
-    <label><input id="select-all-rules" type="checkbox" data-action="select-all-rules"> 全选</label>
-    <button class="secondary" type="button" data-action="bulk-enable-rules">启用所选</button>
-    <button class="secondary" type="button" data-action="bulk-disable-rules">禁用所选</button>
-    <button class="danger" type="button" data-action="bulk-delete-rules">删除所选</button>
+    <label><input id="select-all-rule-groups" type="checkbox" data-action="select-all-rule-groups"> 全选期刊组</label>
+    <button class="secondary" type="button" data-action="bulk-enable-groups">启用所选组</button>
+    <button class="secondary" type="button" data-action="bulk-disable-groups">禁用所选组</button>
+    <button class="danger" type="button" data-action="bulk-delete-groups">删除所选组</button>
   </div>
-  <div class="table-wrap">
-  <table class="rules-table">
-    <thead>
-      <tr>
-        <th></th>
-        <th>启用</th>
-        <th>来源</th>
-        <th>期刊名</th>
-        <th>文件夹</th>
-        <th>置信度</th>
-        <th>操作</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${entries.map((rule) => `<tr>
-        <td><input type="checkbox" class="rule-select" data-key="${escapeHtml(rule.sourceKey)}"></td>
-        <td><input type="checkbox" data-action="toggle-rule" data-key="${escapeHtml(rule.sourceKey)}" ${rule.enabled ? "checked" : ""}></td>
-        <td><code>${escapeHtml(rule.sourceKey)}</code><div class="reason">${escapeHtml(rule.reason || "")}</div></td>
-        <td><input type="text" data-field="journalName" data-key="${escapeHtml(rule.sourceKey)}" value="${escapeHtml(rule.journalName)}"></td>
-        <td><select data-field="folderId" data-key="${escapeHtml(rule.sourceKey)}">${renderFolderOptions(rule.folderId)}</select></td>
-        <td>${escapeHtml(String(rule.confidence ?? ""))}</td>
-        <td><div class="inline-actions">
-          <button type="button" data-action="save-rule" data-key="${escapeHtml(rule.sourceKey)}">保存</button>
-          <button class="danger" type="button" data-action="delete-rule" data-key="${escapeHtml(rule.sourceKey)}">删除</button>
-        </div></td>
-      </tr>`).join("")}
-    </tbody>
-  </table>
+  <div class="rule-groups">
+    ${groups.map(renderRuleGroup).join("")}
+  </div>`;
+  bindRuleGroupSelectionGuards(container);
+}
+
+function renderRuleGroup(group) {
+  const enabledCount = group.rules.filter((rule) => rule.enabled).length;
+  const avgConfidence = average(group.rules.map((rule) => Number(rule.confidence)).filter(Number.isFinite));
+  return `<details class="rule-group" data-group-key="${escapeHtml(group.groupKey)}">
+    <summary>
+      <input type="checkbox" class="rule-group-select" data-group-key="${escapeHtml(group.groupKey)}" title="选择期刊组">
+      <span class="rule-group-title">${escapeHtml(group.journalName)}</span>
+      <span class="pill">${enabledCount}/${group.rules.length} 来源启用</span>
+      <span class="pill">置信度 ${escapeHtml(avgConfidence || "-")}</span>
+    </summary>
+    <div class="rule-group-body">
+      <label>期刊名 <input type="text" data-field="groupJournalName" data-group-key="${escapeHtml(group.groupKey)}" value="${escapeHtml(group.journalName)}"></label>
+      <label>目标文件夹 <select data-field="groupFolderId" data-group-key="${escapeHtml(group.groupKey)}">${renderFolderOptions(group.folderId)}</select></label>
+      <div class="inline-actions">
+        <button type="button" data-action="save-group" data-group-key="${escapeHtml(group.groupKey)}">保存组</button>
+        <button class="secondary" type="button" data-action="enable-group" data-group-key="${escapeHtml(group.groupKey)}">启用组</button>
+        <button class="secondary" type="button" data-action="disable-group" data-group-key="${escapeHtml(group.groupKey)}">禁用组</button>
+        <button class="danger" type="button" data-action="delete-group" data-group-key="${escapeHtml(group.groupKey)}">删除组</button>
+      </div>
+      <div class="rule-source-list">
+        ${group.rules.map(renderRuleSource).join("")}
+      </div>
+    </div>
+  </details>`;
+}
+
+function renderRuleSource(rule) {
+  return `<div class="rule-source">
+    <label><input type="checkbox" data-action="toggle-rule" data-key="${escapeHtml(rule.sourceKey)}" ${rule.enabled ? "checked" : ""}> 启用</label>
+    <code>${escapeHtml(rule.sourceKey)}</code>
+    <span class="pill">${escapeHtml(String(rule.confidence ?? "-"))}</span>
+    <div class="reason">${escapeHtml(rule.reason || "")}</div>
+    <div class="inline-actions">
+      <button class="danger" type="button" data-action="delete-rule" data-key="${escapeHtml(rule.sourceKey)}">删除来源</button>
+    </div>
   </div>`;
 }
 
@@ -199,7 +282,7 @@ function renderPending(pendingConfirmations) {
       ${entries.map((item) => `<tr>
         <td><code>${escapeHtml(item.sourceKey)}</code><div class="reason">${escapeHtml(item.reason || "")}</div></td>
         <td>${escapeHtml(item.sampleSubject || "")}<br>${escapeHtml(item.sampleAuthor || "")}</td>
-        <td>${escapeHtml(item.journalName || "")}${renderPendingTarget(item)}</td>
+        <td>${escapeHtml(item.journalName || "")}${renderPendingTarget(item)}${renderPendingTags(item)}</td>
         <td>${escapeHtml(String(item.confidence ?? ""))}</td>
         <td><div class="inline-actions">
           <button type="button" data-action="accept-pending" data-key="${escapeHtml(item.sourceKey)}:${escapeHtml(String(item.messageId))}">接受</button>
@@ -222,14 +305,64 @@ function renderPendingTarget(item) {
   return "";
 }
 
+function renderPendingTags(item) {
+  const parts = [];
+  if (item.importance) {
+    parts.push(`重要程度：${item.importance}`);
+  }
+  if (item.academicTags?.length) {
+    parts.push(`标签：${item.academicTags.join("、")}`);
+  }
+  return parts.length ? `<div class="reason">${escapeHtml(parts.join("；"))}</div>` : "";
+}
+
 async function handleRulesClick(event) {
   const action = event.target.dataset.action;
   if (!action) {
     return;
   }
 
-  if (action === "bulk-enable-rules" || action === "bulk-disable-rules" || action === "bulk-delete-rules") {
-    await handleBulkRuleAction(action);
+  if (action === "bulk-enable-groups" || action === "bulk-disable-groups" || action === "bulk-delete-groups") {
+    await handleBulkGroupAction(action);
+    return;
+  }
+
+  const state = await getState();
+  const journalRules = { ...state.journalRules };
+  const groups = groupRules(Object.values(journalRules));
+  const groupKey = event.target.dataset.groupKey;
+  if (groupKey) {
+    const group = groups.find((item) => item.groupKey === groupKey);
+    if (!group) {
+      return;
+    }
+
+    if (action === "save-group") {
+      const container = event.target.closest(".rule-group");
+      const journalName = container.querySelector('[data-field="groupJournalName"]').value.trim() || group.journalName;
+      const folderId = container.querySelector('[data-field="groupFolderId"]').value || group.folderId;
+      for (const rule of group.rules) {
+        journalRules[rule.sourceKey] = {
+          ...journalRules[rule.sourceKey],
+          journalName,
+          folderId,
+          updatedAt: new Date().toISOString()
+        };
+      }
+    } else if (action === "enable-group" || action === "disable-group") {
+      setGroupEnabled(journalRules, group.rules, action === "enable-group");
+    } else if (action === "delete-group") {
+      if (!confirm(`删除期刊组及其 ${group.rules.length} 个来源？\n${group.journalName}`)) {
+        return;
+      }
+      for (const rule of group.rules) {
+        delete journalRules[rule.sourceKey];
+      }
+    }
+
+    await patchStorage({ journalRules });
+    setStatus("规则组已更新");
+    await render();
     return;
   }
 
@@ -238,8 +371,6 @@ async function handleRulesClick(event) {
     return;
   }
 
-  const state = await getState();
-  const journalRules = { ...state.journalRules };
   const rule = journalRules[key];
   if (!rule && action !== "delete-rule") {
     return;
@@ -248,13 +379,8 @@ async function handleRulesClick(event) {
   if (action === "toggle-rule") {
     rule.enabled = event.target.checked;
     rule.updatedAt = new Date().toISOString();
-  } else if (action === "save-rule") {
-    const row = event.target.closest("tr");
-    rule.journalName = row.querySelector('[data-field="journalName"]').value.trim() || rule.journalName;
-    rule.folderId = row.querySelector('[data-field="folderId"]').value || rule.folderId;
-    rule.updatedAt = new Date().toISOString();
   } else if (action === "delete-rule") {
-    if (!confirm(`删除规则？\n${key}`)) {
+    if (!confirm(`删除来源规则？\n${key}`)) {
       return;
     }
     delete journalRules[key];
@@ -272,52 +398,102 @@ async function handleRulesClick(event) {
   await render();
 }
 
+function stopRuleGroupCheckboxToggle(event) {
+  event.stopPropagation();
+}
+
+function bindRuleGroupSelectionGuards(container) {
+  for (const checkbox of container.querySelectorAll(".rule-group-select")) {
+    checkbox.addEventListener("click", stopRuleGroupCheckboxToggle);
+  }
+}
+
 function handleRulesChange(event) {
-  if (event.target.dataset.action !== "select-all-rules") {
+  if (event.target.dataset.action !== "select-all-rule-groups") {
     return;
   }
   const checked = event.target.checked;
-  for (const checkbox of document.querySelectorAll(".rule-select")) {
+  for (const checkbox of document.querySelectorAll(".rule-group-select")) {
     checkbox.checked = checked;
   }
 }
 
-async function handleBulkRuleAction(action) {
-  const keys = getSelectedRuleKeys();
-  if (!keys.length) {
-    setStatus("请先选择规则");
+async function handleBulkGroupAction(action) {
+  const groupKeys = getSelectedGroupKeys();
+  if (!groupKeys.length) {
+    setStatus("请先选择期刊组");
     return;
   }
 
   const state = await getState();
   const journalRules = { ...state.journalRules };
-  const now = new Date().toISOString();
+  const groups = groupRules(Object.values(journalRules));
+  const selectedGroups = groups.filter((group) => groupKeys.includes(group.groupKey));
 
-  if (action === "bulk-delete-rules" && !confirm(`删除选中的 ${keys.length} 条规则？`)) {
+  if (action === "bulk-delete-groups" && !confirm(`删除选中的 ${selectedGroups.length} 个期刊组？`)) {
     return;
   }
 
-  for (const key of keys) {
-    if (action === "bulk-delete-rules") {
-      delete journalRules[key];
-    } else if (journalRules[key]) {
-      journalRules[key] = {
-        ...journalRules[key],
-        enabled: action === "bulk-enable-rules",
-        updatedAt: now
-      };
+  for (const group of selectedGroups) {
+    if (action === "bulk-delete-groups") {
+      for (const rule of group.rules) {
+        delete journalRules[rule.sourceKey];
+      }
+    } else {
+      setGroupEnabled(journalRules, group.rules, action === "bulk-enable-groups");
     }
   }
 
   await patchStorage({ journalRules });
-  setStatus(action === "bulk-delete-rules" ? `已删除 ${keys.length} 条规则` : `已更新 ${keys.length} 条规则`);
+  setStatus(action === "bulk-delete-groups" ? `已删除 ${selectedGroups.length} 个期刊组` : `已更新 ${selectedGroups.length} 个期刊组`);
   await render();
 }
 
-function getSelectedRuleKeys() {
-  return Array.from(document.querySelectorAll(".rule-select:checked"))
-    .map((checkbox) => checkbox.dataset.key)
+function getSelectedGroupKeys() {
+  return Array.from(document.querySelectorAll(".rule-group-select:checked"))
+    .map((checkbox) => checkbox.dataset.groupKey)
     .filter(Boolean);
+}
+
+function groupRules(rules) {
+  const map = new Map();
+  for (const rule of rules) {
+    const groupKey = rule.folderId || `journal:${rule.journalName || "Unknown Journal"}`;
+    if (!map.has(groupKey)) {
+      map.set(groupKey, {
+        groupKey,
+        journalName: rule.journalName || "Unknown Journal",
+        folderId: rule.folderId || "",
+        rules: []
+      });
+    }
+    map.get(groupKey).rules.push(rule);
+  }
+
+  return [...map.values()]
+    .map((group) => ({
+      ...group,
+      rules: group.rules.sort((a, b) => String(a.sourceKey).localeCompare(String(b.sourceKey)))
+    }))
+    .sort((a, b) => String(a.journalName).localeCompare(String(b.journalName)));
+}
+
+function setGroupEnabled(journalRules, rules, enabled) {
+  const now = new Date().toISOString();
+  for (const rule of rules) {
+    journalRules[rule.sourceKey] = {
+      ...journalRules[rule.sourceKey],
+      enabled,
+      updatedAt: now
+    };
+  }
+}
+
+function average(values) {
+  if (!values.length) {
+    return "";
+  }
+  return (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(2);
 }
 
 async function handleBlacklistClick(event) {
@@ -353,7 +529,8 @@ async function handlePendingClick(event) {
         type: "accept-pending",
         pendingKey: key
       });
-      setStatus(`已接受并创建规则：${result.rule?.journalName || item.journalName || item.sourceKey}`);
+      const copiedText = result.copied ? "，已复制原邮件" : result.messageFound ? "，原邮件已更新" : "，原邮件未找到";
+      setStatus(`已接受并创建规则：${result.rule?.journalName || item.journalName || item.sourceKey}${copiedText}`);
       await render();
     } catch (error) {
       setStatus(`接受失败：${error.message || error}`);
@@ -414,7 +591,10 @@ function markPendingRecordResolved(processedMessages, item, action) {
 async function runDigestNow() {
   setStatus("正在生成简报...");
   try {
-    const result = await messenger.runtime.sendMessage({ type: "run-digest-now" });
+    const result = await messenger.runtime.sendMessage({
+      type: "run-digest-now",
+      targetDate: getValue("digestTargetDate")
+    });
     setStatus(`简报任务完成：${result.status}`);
   } catch (error) {
     setStatus(`简报生成失败：${error.message || error}`);
@@ -461,34 +641,47 @@ function splitLines(value) {
 }
 
 function setValue(id, value) {
-  document.getElementById(id).value = value ?? "";
+  const element = document.getElementById(id);
+  if (element) {
+    element.value = value ?? "";
+  }
 }
 
 function getValue(id) {
-  return document.getElementById(id).value;
+  return document.getElementById(id)?.value ?? "";
 }
 
 function setChecked(id, value) {
-  document.getElementById(id).checked = Boolean(value);
+  const element = document.getElementById(id);
+  if (element) {
+    element.checked = Boolean(value);
+  }
 }
 
 function getChecked(id) {
-  return document.getElementById(id).checked;
+  return Boolean(document.getElementById(id)?.checked);
 }
 
 function setMultiValue(id, values) {
   const selected = new Set(values);
-  for (const option of document.getElementById(id).options) {
+  const element = document.getElementById(id);
+  if (!element) {
+    return;
+  }
+  for (const option of element.options) {
     option.selected = selected.has(option.value);
   }
 }
 
 function getMultiValue(id) {
-  return Array.from(document.getElementById(id).selectedOptions).map((option) => option.value);
+  return Array.from(document.getElementById(id)?.selectedOptions || []).map((option) => option.value);
 }
 
 function setStatus(value) {
-  document.getElementById("status").textContent = value;
+  const element = document.getElementById("status");
+  if (element) {
+    element.textContent = value;
+  }
 }
 
 function clampNumber(value, min, max, fallback) {

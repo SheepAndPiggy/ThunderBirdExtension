@@ -1,11 +1,27 @@
+export const DEFAULT_AI_MODEL_ROUTING = {
+  default: "deepseek-v4-flash",
+  batchClassification: "deepseek-v4-flash",
+  singleClassification: "deepseek-v4-flash",
+  ruleVerification: "deepseek-v4-flash",
+  lowConfidenceReview: "deepseek-v4-pro",
+  paperExtraction: "deepseek-v4-pro",
+  paperSummary: "deepseek-v4-flash",
+  importantPaperSummary: "deepseek-v4-pro",
+  digestOverview: "deepseek-v4-pro",
+  digestGlossary: "deepseek-v4-pro"
+};
+
 export const DEFAULT_SETTINGS = {
   autoOrganizeEnabled: true,
   monitorScope: "inbox",
   rootFolderName: "学术论文",
+  rootParentFolderId: "",
   digestFolderName: "每日简报",
   digestTargetFolderId: "",
   digestTime: "08:00",
   digestWindow: "yesterday",
+  digestPeriodDays: 1,
+  digestScheduleIntervalDays: 1,
   classificationThreshold: 0.62,
   autoCreateRules: true,
   autoCopyMessages: true,
@@ -14,10 +30,13 @@ export const DEFAULT_SETTINGS = {
   addTag: true,
   flagged: false,
   createJournalTags: true,
+  createAcademicTopicTags: true,
+  createImportanceTags: true,
   generateEmptyDigest: false,
   aiProvider: "mock",
-  aiBaseUrl: "",
-  aiModel: "",
+  aiBaseUrl: "https://api.deepseek.com",
+  aiModel: DEFAULT_AI_MODEL_ROUTING.default,
+  aiModelRouting: DEFAULT_AI_MODEL_ROUTING,
   aiApiKey: "",
   allowRemoteAI: false,
   allowBodySnippetForAI: false,
@@ -40,12 +59,14 @@ export const DEFAULT_STORAGE = {
   processedMessages: {},
   generatedDigests: {},
   scanJobs: {},
+  digestJobs: {},
   stats: {
     processed: 0,
     copied: 0,
     pending: 0,
     blacklisted: 0,
     digestGenerated: 0,
+    lastScheduledDigestAt: "",
     lastRunAt: "",
     lastError: ""
   }
@@ -192,6 +213,25 @@ export async function updateScanJob(jobId, patch) {
   );
   await messenger.storage.local.set({ scanJobs });
   return scanJobs[jobId];
+}
+
+export async function updateDigestJob(jobId, patch) {
+  const state = await getState();
+  let digestJobs = {
+    ...state.digestJobs,
+    [jobId]: {
+      ...(state.digestJobs[jobId] || {}),
+      ...patch,
+      updatedAt: new Date().toISOString()
+    }
+  };
+  digestJobs = Object.fromEntries(
+    Object.entries(digestJobs)
+      .sort(([, a], [, b]) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
+      .slice(0, 20)
+  );
+  await messenger.storage.local.set({ digestJobs });
+  return digestJobs[jobId];
 }
 
 export async function rememberGeneratedDigest(dateKey, details) {

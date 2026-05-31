@@ -18,9 +18,12 @@
           <label><input id="autoOrganizeEnabled" type="checkbox"> 启用自动整理</label>
           <label>监听范围
             <select id="monitorScope">
-              <option value="inbox">仅 Inbox</option>
+              <option value="inbox">任意邮箱的收件箱</option>
               <option value="all">所有文件夹</option>
             </select>
+          </label>
+          <label>分类根目录位置
+            <select id="rootParentFolderId"></select>
           </label>
           <label>根文件夹名称 <input id="rootFolderName" type="text"></label>
           <label>分类阈值 <input id="classificationThreshold" type="number" min="0" max="1" step="0.01"></label>
@@ -29,20 +32,26 @@
           <label><input id="markAsUnread" type="checkbox"> 整理后保持未读</label>
           <label><input id="addTag" type="checkbox"> 添加标签</label>
           <label><input id="createJournalTags" type="checkbox"> 创建期刊专属标签</label>
+          <label><input id="createAcademicTopicTags" type="checkbox"> 创建学术主题标签</label>
+          <label><input id="createImportanceTags" type="checkbox"> 创建重要程度标签</label>
           <label><input id="flagged" type="checkbox"> 星标</label>
           <label>最多保留处理记录 <input id="maxProcessedMessageRecords" type="number" min="100" max="50000" step="100"></label>
-          <p class="note">当前 MailExtension API 不支持修改邮件 priority，MVP 不提供重要程度修改。</p>
+          <p class="note">新邮件到达任意邮箱的收件箱时会自动执行分类。当前 MailExtension API 不支持修改邮件 priority，因此重要程度会通过标签体现。</p>
         </section>
 
         <section>
           <h2>每日简报</h2>
           <label>简报时间 <input id="digestTime" type="time"></label>
+          <label>指定生成日期 <input id="digestTargetDate" type="date"></label>
+          <label>简报覆盖天数 <input id="digestPeriodDays" type="number" min="1" max="30" step="1"></label>
+          <label>自动生成间隔天数 <input id="digestScheduleIntervalDays" type="number" min="1" max="30" step="1"></label>
           <label>简报文件夹名称 <input id="digestFolderName" type="text"></label>
           <label>简报目标文件夹
             <select id="digestTargetFolderId"></select>
           </label>
           <label><input id="generateEmptyDigest" type="checkbox"> 无内容时仍生成空简报</label>
-          <button id="run-digest" type="button">立即生成昨日简报</button>
+          <p class="note">自动任务会每天到指定时间检查；若距离上次自动简报已达到间隔天数，就生成覆盖天数范围的简报。例如覆盖天数和间隔天数都设为 7，即每 7 天早上八点生成一次过去 7 天的简报。</p>
+          <button id="run-digest" type="button">立即生成简报</button>
         </section>
 
         <section>
@@ -54,13 +63,28 @@
             </select>
           </label>
           <label>API Base URL <input id="aiBaseUrl" type="url" placeholder="https://api.deepseek.com"></label>
-          <label>Model <input id="aiModel" type="text" placeholder="deepseek-v4-flash 或 deepseek-v4-pro"></label>
+          <label>默认/兜底模型 <input id="aiModel" type="text" placeholder="deepseek-v4-flash"></label>
+          <fieldset class="model-routing">
+            <legend>模型路由</legend>
+            <div class="route-grid">
+              <label>批量邮件分类 <input id="aiModelRoute_batchClassification" type="text" placeholder="deepseek-v4-flash"></label>
+              <label>单封邮件分类 <input id="aiModelRoute_singleClassification" type="text" placeholder="deepseek-v4-flash"></label>
+              <label>已有规则复核 <input id="aiModelRoute_ruleVerification" type="text" placeholder="deepseek-v4-flash"></label>
+              <label>低置信度二次判断 <input id="aiModelRoute_lowConfidenceReview" type="text" placeholder="deepseek-v4-pro"></label>
+              <label>简报论文抽取 <input id="aiModelRoute_paperExtraction" type="text" placeholder="deepseek-v4-pro"></label>
+              <label>普通论文摘要 <input id="aiModelRoute_paperSummary" type="text" placeholder="deepseek-v4-flash"></label>
+              <label>高相关论文摘要 <input id="aiModelRoute_importantPaperSummary" type="text" placeholder="deepseek-v4-pro"></label>
+              <label>简报整体概览 <input id="aiModelRoute_digestOverview" type="text" placeholder="deepseek-v4-pro"></label>
+              <label>术语解释 <input id="aiModelRoute_digestGlossary" type="text" placeholder="deepseek-v4-pro"></label>
+            </div>
+            <button class="secondary" id="restore-ai-routing" type="button">恢复推荐路由</button>
+          </fieldset>
           <label>API Key <input id="aiApiKey" type="password"></label>
           <label><input id="allowRemoteAI" type="checkbox"> 允许远程 AI 调用</label>
           <label><input id="allowBodySnippetForAI" type="checkbox"> 允许发送正文片段</label>
           <label>AI 批量分类数量 <input id="aiBatchSize" type="number" min="1" max="50" step="1"></label>
-          <label>每封邮件最多发送字符数 <input id="maxCharsPerEmail" type="number" min="300" step="100"></label>
-          <p class="note">当前 manifest 只授权 DeepSeek 域名。勾选远程 AI 后，扫描文件夹会把无已有规则且不在黑名单中的邮件按批次发送到 DeepSeek `/chat/completions`。默认不发送正文片段。</p>
+          <label>分类时每封邮件最多发送字符数 <input id="maxCharsPerEmail" type="number" min="300" step="100"></label>
+          <p class="note">当前 manifest 只授权 DeepSeek 域名。勾选远程 AI 后，扫描文件夹会把不在黑名单中的邮件按批次发送到 DeepSeek `/chat/completions`；已有规则只作为文件夹提示，AI 仍会逐封判断是不是期刊推送。默认路由使用 flash 处理高频分类和普通摘要，使用 pro 处理低置信度复核、论文抽取、整体概览和术语解释。默认不发送正文片段，误判较多时可在隐私允许的情况下开启正文片段。该字符数限制只用于分类；生成简报时若允许发送正文片段，会发送推送邮件的完整正文供 AI 抽取论文条目。</p>
         </section>
 
         <section>

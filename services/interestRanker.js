@@ -10,7 +10,7 @@ export class InterestRanker {
   }
 }
 
-function scorePaper(paper, settings) {
+export function scorePaper(paper, settings) {
   const haystack = [
     paper.title,
     paper.abstract,

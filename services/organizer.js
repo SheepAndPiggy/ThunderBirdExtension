@@ -19,7 +19,7 @@ export async function processIncomingMessage(messageHeader, sourceFolder, settin
   }
 
   const existingRule = state.journalRules[source.sourceKey];
-  if (existingRule?.enabled) {
+  if (existingRule?.enabled && !shouldVerifyExistingRuleWithAI(settings)) {
     const applied = await applyRule(messageHeader, sourceFolder || messageHeader.folder, existingRule, settings);
     const status = applied.copyError ? "copy-failed" : "rule-applied";
     await recordProcessedMessage(messageHeader, {
@@ -32,8 +32,22 @@ export async function processIncomingMessage(messageHeader, sourceFolder, settin
     return { status, sourceKey: source.sourceKey, rule: existingRule, copyError: applied.copyError };
   }
 
-  const classification = await classifyMessage(context, settings);
-  if (!classification.isJournal || classification.confidence < settings.classificationThreshold) {
+  const classification = await classifyMessage(context, settings, { existingRule });
+  if (!classification.isJournal) {
+    const status = shouldVerifyExistingRuleWithAI(settings) ? "ignored-ai" : "pending";
+    if (status === "pending") {
+      await rememberPendingClassification(context, classification);
+    }
+    await recordProcessedMessage(messageHeader, {
+      status,
+      sourceKey: source.sourceKey,
+      journalName: classification.journalName,
+      pending: status === "pending"
+    });
+    return { status, sourceKey: source.sourceKey, classification };
+  }
+
+  if (classification.confidence < settings.classificationThreshold) {
     await rememberPendingClassification(context, classification);
     await recordProcessedMessage(messageHeader, {
       status: "pending",
@@ -42,6 +56,20 @@ export async function processIncomingMessage(messageHeader, sourceFolder, settin
       pending: true
     });
     return { status: "pending", sourceKey: source.sourceKey, classification };
+  }
+
+  if (existingRule?.enabled) {
+    const runtimeRule = mergeRuleWithClassification(existingRule, classification);
+    const applied = await applyRule(messageHeader, sourceFolder || messageHeader.folder, runtimeRule, settings);
+    const status = applied.copyError ? "copy-failed" : "rule-applied";
+    await recordProcessedMessage(messageHeader, {
+      status,
+      sourceKey: source.sourceKey,
+      journalName: runtimeRule.journalName,
+      copied: applied.copied,
+      targetFolderId: applied.targetFolderId
+    });
+    return { status, sourceKey: source.sourceKey, rule: runtimeRule, copyError: applied.copyError };
   }
 
   if (!settings.autoCreateRules) {
@@ -74,6 +102,10 @@ export async function processIncomingMessage(messageHeader, sourceFolder, settin
   return { status, sourceKey: source.sourceKey, rule, copyError: applied.copyError };
 }
 
+function shouldVerifyExistingRuleWithAI(settings) {
+  return settings.aiProvider === "openai-compatible" && settings.allowRemoteAI;
+}
+
 export async function markMessageAsJournal(messageHeader, sourceFolder, settings, journalName = "") {
   const context = await buildMessageContext(messageHeader, settings);
   const source = deriveSourceKey(context);
@@ -83,7 +115,10 @@ export async function markMessageAsJournal(messageHeader, sourceFolder, settings
     journalName: journalName || context.header.subject || "Unknown Journal",
     sourceKey: source.sourceKey,
     sourceType: source.sourceType,
-    reason: "用户手动标记"
+    reason: "用户手动标记",
+    academicTags: ["手动标记"],
+    importance: "medium",
+    importanceReason: "用户手动标记为期刊来源"
   };
   const rule = await createOrUpdateRule({
     messageHeader,
@@ -173,13 +208,9 @@ export async function createOrUpdateRule({ messageHeader, sourceFolder, settings
     classification,
     journalName
   });
-  const tagKeys = [];
-  if (settings.addTag) {
-    tagKeys.push(await ensureTag("学术论文", "#2f7d32"));
-    if (settings.createJournalTags) {
-      tagKeys.push(await ensureTag(`Journal: ${journalName}`, "#2662a6"));
-    }
-  }
+  const tagKeys = settings.addTag
+    ? await buildTagKeys(journalName, classification, settings)
+    : [];
 
   const now = new Date().toISOString();
   const existing = state.journalRules[classification.sourceKey];
@@ -193,6 +224,9 @@ export async function createOrUpdateRule({ messageHeader, sourceFolder, settings
     enabled: true,
     confidence: classification.confidence,
     reason: classification.reason,
+    academicTags: normalizeAcademicTags(classification.academicTags || classification.topicTags || classification.tags),
+    importance: normalizeImportance(classification.importance, classification.confidence),
+    importanceReason: classification.importanceReason || "",
     createdAt: existing?.createdAt || now,
     updatedAt: now,
     actions: {
@@ -222,7 +256,10 @@ export async function createRuleFromPendingItem(item, settings) {
     journalName: item.journalName || item.createFolderName || "Unknown Journal",
     folderId: item.folderId || "",
     createFolderName: item.createFolderName || item.journalName || "",
-    reason: item.reason ? `用户接受待确认：${item.reason}` : "用户接受待确认"
+    reason: item.reason ? `用户接受待确认：${item.reason}` : "用户接受待确认",
+    academicTags: normalizeAcademicTags(item.academicTags || item.topicTags || item.tags),
+    importance: normalizeImportance(item.importance, item.confidence),
+    importanceReason: item.importanceReason || ""
   };
   const state = await getState();
   const journalName = sanitizeFolderName(classification.journalName);
@@ -233,13 +270,9 @@ export async function createRuleFromPendingItem(item, settings) {
     classification,
     journalName
   });
-  const tagKeys = [];
-  if (settings.addTag) {
-    tagKeys.push(await ensureTag("学术论文", "#2f7d32"));
-    if (settings.createJournalTags) {
-      tagKeys.push(await ensureTag(`Journal: ${journalName}`, "#2662a6"));
-    }
-  }
+  const tagKeys = settings.addTag
+    ? await buildTagKeys(journalName, classification, settings)
+    : [];
 
   const now = new Date().toISOString();
   const existing = state.journalRules[classification.sourceKey];
@@ -253,6 +286,9 @@ export async function createRuleFromPendingItem(item, settings) {
     enabled: true,
     confidence: classification.confidence,
     reason: classification.reason,
+    academicTags: classification.academicTags,
+    importance: classification.importance,
+    importanceReason: classification.importanceReason,
     createdAt: existing?.createdAt || now,
     updatedAt: now,
     actions: {
@@ -294,13 +330,32 @@ async function resolveJournalFolder({ messageHeader, sourceFolder, settings, cla
 }
 
 export async function applyRule(messageHeader, sourceFolder, rule, settings) {
-  const actions = { ...rule.actions };
+  const actions = {
+    copyToJournalFolder: settings.autoCopyMessages ?? settings.autoMoveMessages,
+    markAsUnread: settings.markAsUnread,
+    addTag: settings.addTag,
+    flagged: settings.flagged,
+    ...(rule.actions || {})
+  };
+  actions.copyToJournalFolder = settings.autoCopyMessages ?? settings.autoMoveMessages;
+  actions.markAsUnread = settings.markAsUnread;
+  actions.addTag = settings.addTag;
+  actions.flagged = settings.flagged;
   const updateProperties = {};
 
   if (actions.addTag) {
-    const tagKeys = rule.tagKeys?.length ? rule.tagKeys : [rule.tagKey].filter(Boolean);
-    if (tagKeys.length) {
-      updateProperties.tags = tagKeys;
+    try {
+      const tagKeys = await resolveTagKeys(rule, settings);
+      if (tagKeys.length) {
+        updateProperties.tags = tagKeys;
+      }
+    } catch (error) {
+      console.warn("Unable to prepare message tags; copy will still be attempted.", {
+        messageId: messageHeader.id,
+        subject: messageHeader.subject,
+        journalName: rule.journalName,
+        error
+      });
     }
   }
   if (actions.markAsUnread) {
@@ -310,25 +365,36 @@ export async function applyRule(messageHeader, sourceFolder, rule, settings) {
     updateProperties.flagged = true;
   }
 
+  let updateError = "";
   if (Object.keys(updateProperties).length) {
-    await messenger.messages.update(messageHeader.id, updateProperties);
+    try {
+      await messenger.messages.update(messageHeader.id, updateProperties);
+    } catch (error) {
+      updateError = error.message || String(error);
+      console.warn("Message matched a journal rule, but updating tags/read/star failed; copy will still be attempted.", {
+        messageId: messageHeader.id,
+        subject: messageHeader.subject,
+        updateProperties,
+        error
+      });
+    }
   }
 
   if ((settings.autoCopyMessages ?? settings.autoMoveMessages) && (actions.copyToJournalFolder ?? actions.moveToJournalFolder) && rule.folderId) {
     const currentFolderId = sourceFolder?.id || messageHeader.folder?.id;
     if (currentFolderId === rule.folderId) {
-      return { copied: false, targetFolderId: rule.folderId, skippedCopy: "already-in-target-folder" };
+      return { copied: false, targetFolderId: rule.folderId, skippedCopy: "already-in-target-folder", updateError };
     }
 
     const state = await getState();
     const record = state.processedMessages[getMessageRecordKey(messageHeader)];
     if (record?.copied && record.targetFolderId === rule.folderId) {
-      return { copied: true, targetFolderId: rule.folderId, skippedCopy: "already-copied" };
+      return { copied: true, targetFolderId: rule.folderId, skippedCopy: "already-copied", updateError };
     }
 
     try {
       await copyWithRetry(messageHeader.id, rule.folderId);
-      return { copied: true, targetFolderId: rule.folderId };
+      return { copied: true, targetFolderId: rule.folderId, updateError };
     } catch (error) {
       if (isMessageNotFoundError(error)) {
         console.info("Message disappeared before it could be copied; treating it as already handled.", {
@@ -340,7 +406,8 @@ export async function applyRule(messageHeader, sourceFolder, rule, settings) {
         return {
           copied: false,
           targetFolderId: rule.folderId,
-          skippedCopy: "message-not-found"
+          skippedCopy: "message-not-found",
+          updateError
         };
       }
       console.warn("Message matched a journal rule, but copying it failed.", {
@@ -353,12 +420,145 @@ export async function applyRule(messageHeader, sourceFolder, rule, settings) {
       return {
         copied: false,
         targetFolderId: rule.folderId,
-        copyError: error.message || String(error)
+        copyError: error.message || String(error),
+        updateError
       };
     }
   }
 
-  return { copied: false };
+  return { copied: false, updateError };
+}
+
+async function resolveTagKeys(rule, settings) {
+  const tagKeys = await buildTagKeys(rule.journalName, rule, settings);
+  if (!tagKeys.length && rule.tagKeys?.length) {
+    tagKeys.push(...rule.tagKeys.filter(Boolean));
+  }
+  if (!tagKeys.length && rule.tagKey) {
+    tagKeys.push(rule.tagKey);
+  }
+  return [...new Set(tagKeys.filter(Boolean))];
+}
+
+function mergeRuleWithClassification(rule, classification) {
+  return {
+    ...rule,
+    academicTags: normalizeAcademicTags(classification.academicTags || classification.topicTags || classification.tags || rule.academicTags),
+    importance: normalizeImportance(classification.importance || rule.importance, classification.confidence ?? rule.confidence),
+    importanceReason: classification.importanceReason || rule.importanceReason || "",
+    confidence: classification.confidence ?? rule.confidence,
+    reason: classification.reason || rule.reason
+  };
+}
+
+async function buildTagKeys(journalName, classification, settings) {
+  const tagKeys = [];
+  tagKeys.push(await ensureTag("学术论文", "#2f7d32"));
+
+  if (settings.createJournalTags && journalName) {
+    tagKeys.push(await ensureTag(`Journal: ${journalName}`, "#2662a6"));
+  }
+
+  if (settings.createAcademicTopicTags) {
+    tagKeys.push(await ensureTag("学术: 期刊推送", "#2f7d32"));
+    for (const label of normalizeAcademicTags(classification.academicTags || classification.topicTags || classification.tags)) {
+      tagKeys.push(await ensureTag(`学术: ${label}`, topicTagColor(label)));
+    }
+  }
+
+  if (settings.createImportanceTags) {
+    const importance = normalizeImportance(classification.importance, classification.confidence);
+    tagKeys.push(await ensureTag(`重要程度: ${importanceLabel(importance)}`, importanceTagColor(importance)));
+  }
+
+  return [...new Set(tagKeys.filter(Boolean))];
+}
+
+function normalizeAcademicTags(value) {
+  const raw = Array.isArray(value) ? value : String(value || "").split(/[,;，；]/);
+  return [...new Set(raw
+    .map((item) => sanitizeTagLabel(item))
+    .filter(Boolean)
+    .slice(0, 5))];
+}
+
+function sanitizeTagLabel(value) {
+  const cleaned = String(value || "")
+    .replace(/^学术[:：]\s*/i, "")
+    .replace(/^重要程度[:：]\s*/i, "")
+    .replace(/[\/\\:*?"<>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 32);
+  return translateAcademicTag(cleaned);
+}
+
+function translateAcademicTag(label) {
+  const normalized = String(label || "").toLowerCase();
+  return {
+    review: "综述",
+    survey: "综述",
+    dataset: "数据集",
+    benchmark: "基准",
+    method: "方法",
+    application: "应用",
+    preprint: "预印本",
+    "table-of-contents": "期刊目录",
+    toc: "期刊目录",
+    "special-issue": "专刊",
+    ai: "人工智能",
+    nlp: "NLP",
+    physics: "物理",
+    mathematics: "数学",
+    medicine: "医学"
+  }[normalized] || label;
+}
+
+function normalizeImportance(value, confidence = 0) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (["high", "medium", "low"].includes(normalized)) {
+    return normalized;
+  }
+  const score = Number(confidence) || 0;
+  if (score >= 0.82) {
+    return "high";
+  }
+  if (score >= 0.6) {
+    return "medium";
+  }
+  return "low";
+}
+
+function importanceLabel(value) {
+  return {
+    high: "高",
+    medium: "中",
+    low: "低"
+  }[value] || "中";
+}
+
+function importanceTagColor(value) {
+  return {
+    high: "#b3261e",
+    medium: "#b06000",
+    low: "#5f6368"
+  }[value] || "#b06000";
+}
+
+function topicTagColor(label) {
+  if (/综述|review|survey/i.test(label)) {
+    return "#7b1fa2";
+  }
+  if (/数据|基准|dataset|benchmark/i.test(label)) {
+    return "#0b57d0";
+  }
+  if (/人工智能|NLP|知识图谱|AI|llm|language/i.test(label)) {
+    return "#006a6a";
+  }
+  if (/生物|医学|clinical|medicine/i.test(label)) {
+    return "#146c2e";
+  }
+  return "#5f6368";
 }
 
 async function copyWithRetry(messageId, folderId) {
@@ -408,6 +608,9 @@ export async function rememberPendingClassification(context, classification) {
         targetMode: classification.targetMode || "",
         confidence: classification.confidence,
         reason: classification.reason,
+        academicTags: normalizeAcademicTags(classification.academicTags || classification.topicTags || classification.tags),
+        importance: normalizeImportance(classification.importance, classification.confidence),
+        importanceReason: classification.importanceReason || "",
         sampleSubject: context.header.subject || "",
         sampleAuthor: context.header.author || "",
         createdAt: new Date().toISOString()
