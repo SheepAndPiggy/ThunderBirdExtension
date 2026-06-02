@@ -69,9 +69,19 @@ button.danger {
   background: #a4000f;
 }
 
+button.secondary {
+  background: #5f6368;
+}
+
+.error-row {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
 .error {
   color: #a4000f;
-  margin: 0 0 10px;
+  margin: 0;
 }
 
 #status {

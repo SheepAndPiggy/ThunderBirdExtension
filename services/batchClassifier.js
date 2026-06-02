@@ -1,4 +1,11 @@
-import { classifyWithHeuristics, deriveSourceKey } from "./classifier.js";
+import {
+  buildSourceGroupKey,
+  classifyWithHeuristics,
+  deriveSourceGroupKey,
+  deriveSourceKey,
+  normalizeJournalNameForContext,
+  recoverAIRejectedJournalClassification
+} from "./classifier.js";
 import {
   classifyBatchWithOpenAICompatibleClient,
   reviewLowConfidenceWithOpenAICompatibleClient
@@ -11,7 +18,7 @@ import {
   rememberPendingClassification
 } from "./organizer.js";
 import { getState, recordProcessedMessage } from "../shared/storage.js";
-import { normalizeSpace, sanitizeFolderName, truncate } from "../shared/text.js";
+import { extractDomain, normalizeSpace, sanitizeFolderName, truncate } from "../shared/text.js";
 
 export async function processMessagesWithBatchAI(messages, sourceFolder, settings, onProgress = null) {
   const summary = {
@@ -49,8 +56,8 @@ export async function processMessagesWithBatchAI(messages, sourceFolder, setting
         continue;
       }
 
-      const existingRule = state.journalRules[source.sourceKey];
       const heuristic = classifyWithHeuristics(context);
+      const existingRule = findExistingRuleForCandidate(state.journalRules, source.sourceKey, heuristic.sourceGroupKey);
       candidates.push({
         message,
         context,
@@ -73,6 +80,7 @@ export async function processMessagesWithBatchAI(messages, sourceFolder, setting
   const existingFolders = await listJournalFolderChoices(settings);
   const existingRules = Object.values(state.journalRules || {}).map((rule) => ({
     sourceKey: rule.sourceKey,
+    sourceGroupKey: rule.sourceGroupKey || "",
     journalName: rule.journalName,
     folderId: rule.folderId,
     enabled: rule.enabled
@@ -125,7 +133,7 @@ export function shouldUseBatchAI(settings) {
 
 async function applyBatchDecisions(batch, decisions, existingFolders, sourceFolder, settings, summary) {
   const byMessageId = new Map(decisions.map((decision) => [String(decision.messageId), decision]));
-  const existingFolderIds = new Set(existingFolders.map((folder) => folder.folderId));
+  const folderIndex = buildFolderIndex(existingFolders);
 
   for (const candidate of batch) {
     try {
@@ -135,10 +143,11 @@ async function applyBatchDecisions(batch, decisions, existingFolders, sourceFold
         continue;
       }
 
-      let classification = normalizeDecision(candidate, decision, existingFolderIds);
+      let classification = normalizeDecision(candidate, decision, folderIndex);
       if (shouldReviewLowConfidence(classification, settings)) {
         classification = await reviewLowConfidenceBatchDecision(candidate, classification, settings);
       }
+      classification = recoverAIRejectedJournalClassification(candidate.context, classification, candidate.heuristic);
       if (!classification.isJournal) {
         await recordProcessedMessage(candidate.message, {
           status: "ignored-ai",
@@ -189,7 +198,8 @@ async function applyFallbackDecision(candidate, sourceFolder, settings, summary)
   const classification = {
     ...candidate.heuristic,
     sourceKey: candidate.source.sourceKey,
-    sourceType: candidate.source.sourceType
+    sourceType: candidate.source.sourceType,
+    sourceGroupKey: candidate.heuristic.sourceGroupKey || deriveSourceGroupKey(candidate.context, candidate.heuristic.journalName)
   };
 
   if (!classification.isJournal || classification.confidence < settings.classificationThreshold) {
@@ -204,12 +214,14 @@ async function applyFallbackDecision(candidate, sourceFolder, settings, summary)
     return;
   }
 
-  const rule = candidate.existingRule || (await createOrUpdateRule({
-    messageHeader: candidate.message,
-    sourceFolder: sourceFolder || candidate.message.folder,
-    settings,
-    classification
-  }));
+  const rule = candidate.existingRule
+    ? await createRuleForExistingGroupCandidate(candidate, sourceFolder, settings, classification)
+    : await createOrUpdateRule({
+      messageHeader: candidate.message,
+      sourceFolder: sourceFolder || candidate.message.folder,
+      settings,
+      classification
+    });
   const applied = await applyRule(candidate.message, sourceFolder || candidate.message.folder, rule, settings);
   const status = applied.copyError ? "copy-failed" : candidate.existingRule ? "rule-applied" : "created-rule";
   await recordProcessedMessage(candidate.message, {
@@ -235,27 +247,44 @@ function buildCandidateMetadata(candidate, settings) {
     heuristicReason: candidate.heuristic.reason,
     existingRule: candidate.existingRule ? {
       sourceKey: candidate.existingRule.sourceKey,
+      sourceGroupKey: candidate.existingRule.sourceGroupKey || "",
       journalName: candidate.existingRule.journalName,
       folderId: candidate.existingRule.folderId,
       confidence: candidate.existingRule.confidence,
       reason: candidate.existingRule.reason
     } : null,
     headersSummary: candidate.context.headersSummary,
+    sourceGroupKey: candidate.heuristic.sourceGroupKey || deriveSourceGroupKey(candidate.context, candidate.heuristic.journalName),
     textExcerpt: settings.allowBodySnippetForAI ? truncate(candidate.context.textExcerpt, 900) : ""
   };
 }
 
-function normalizeDecision(candidate, decision, existingFolderIds) {
+function normalizeDecision(candidate, decision, folderIndex) {
   const target = decision.target || {};
-  let targetMode = ["existing", "create", "none"].includes(target.mode) ? target.mode : "create";
-  if (targetMode === "existing" && !existingFolderIds.has(target.folderId)) {
+  let targetMode = String(target.mode || "").toLowerCase();
+  targetMode = ["existing", "create", "none"].includes(targetMode) ? targetMode : "create";
+  let targetFolder = targetMode === "existing"
+    ? findExistingFolderForDecision(target, decision, candidate, folderIndex)
+    : null;
+  if (targetMode === "existing" && !targetFolder) {
     targetMode = "create";
   }
-  const journalName = sanitizeFolderName(
+  if (targetMode === "none") {
+    targetFolder = null;
+  }
+  const rawJournalName = sanitizeFolderName(
     targetMode === "existing"
-      ? target.folderName || decision.journalName || candidate.heuristic.journalName
+      ? targetFolder.name || decision.journalName || candidate.heuristic.journalName
       : target.createFolderName || decision.journalName || candidate.heuristic.journalName
   );
+  const journalName = normalizeJournalNameForContext(candidate.context, rawJournalName);
+  if (targetMode === "create") {
+    const existingFolder = findFolderByName(journalName, folderIndex);
+    if (existingFolder) {
+      targetMode = "existing";
+      targetFolder = existingFolder;
+    }
+  }
 
   return {
     isJournal: Boolean(decision.isJournal) && targetMode !== "none",
@@ -263,14 +292,111 @@ function normalizeDecision(candidate, decision, existingFolderIds) {
     journalName,
     sourceKey: candidate.source.sourceKey,
     sourceType: candidate.source.sourceType,
+    sourceGroupKey: deriveSourceGroupKey(candidate.context, journalName),
     reason: decision.reason || "AI 批量分类",
     academicTags: normalizeAcademicTags(decision.topicTags || decision.academicTags || decision.tags || candidate.heuristic.academicTags),
     importance: normalizeImportance(decision.importance, decision.confidence ?? candidate.heuristic.confidence),
     importanceReason: decision.importanceReason || "",
-    folderId: targetMode === "existing" ? target.folderId || "" : "",
+    folderId: targetMode === "existing" ? targetFolder.folderId : "",
     targetMode,
     createFolderName: targetMode === "create" ? journalName : ""
   };
+}
+
+function findExistingRuleForCandidate(journalRules, sourceKey, sourceGroupKey) {
+  const exactRule = journalRules[sourceKey];
+  if (exactRule?.enabled) {
+    return exactRule;
+  }
+  if (!sourceGroupKey) {
+    return null;
+  }
+  return Object.values(journalRules || {})
+    .filter((rule) => rule.enabled && ruleSourceGroupKey(rule) === sourceGroupKey)
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0] || null;
+}
+
+function ruleSourceGroupKey(rule) {
+  return rule.sourceGroupKey || buildSourceGroupKey(rule.journalName, extractDomain(rule.sourceKey || ""));
+}
+
+async function createRuleForExistingGroupCandidate(candidate, sourceFolder, settings, classification) {
+  if (candidate.existingRule.sourceKey === candidate.source.sourceKey) {
+    return candidate.existingRule;
+  }
+  return createOrUpdateRule({
+    messageHeader: candidate.message,
+    sourceFolder: sourceFolder || candidate.message.folder,
+    settings,
+    classification: {
+      ...classification,
+      journalName: candidate.existingRule.journalName || classification.journalName,
+      folderId: candidate.existingRule.folderId || classification.folderId || "",
+      createFolderName: candidate.existingRule.journalName || classification.journalName,
+      sourceGroupKey: candidate.existingRule.sourceGroupKey || classification.sourceGroupKey,
+      reason: classification.reason
+        ? `${classification.reason}；同一期刊来源组复用`
+        : "同一期刊来源组复用"
+    }
+  });
+}
+
+function buildFolderIndex(existingFolders) {
+  const byId = new Map();
+  const byName = new Map();
+  for (const folder of existingFolders || []) {
+    byId.set(folder.folderId, folder);
+    for (const key of folderNameKeys(folder)) {
+      if (!byName.has(key)) {
+        byName.set(key, folder);
+      }
+    }
+  }
+  return { byId, byName };
+}
+
+function findExistingFolderForDecision(target, decision, candidate, folderIndex) {
+  if (target.folderId && folderIndex.byId.has(target.folderId)) {
+    return folderIndex.byId.get(target.folderId);
+  }
+
+  const names = [
+    target.folderName,
+    target.createFolderName,
+    decision.journalName,
+    candidate.existingRule?.journalName,
+    candidate.heuristic?.journalName
+  ];
+  for (const name of names) {
+    const key = normalizeFolderMatchKey(name);
+    if (key && folderIndex.byName.has(key)) {
+      return folderIndex.byName.get(key);
+    }
+  }
+  if (candidate.existingRule?.folderId && folderIndex.byId.has(candidate.existingRule.folderId)) {
+    return folderIndex.byId.get(candidate.existingRule.folderId);
+  }
+  return null;
+}
+
+function findFolderByName(name, folderIndex) {
+  const key = normalizeFolderMatchKey(name);
+  return key ? folderIndex.byName.get(key) || null : null;
+}
+
+function folderNameKeys(folder) {
+  return [
+    folder.name,
+    folder.path,
+    String(folder.path || "").split("/").pop()
+  ].map(normalizeFolderMatchKey).filter(Boolean);
+}
+
+function normalizeFolderMatchKey(value) {
+  return normalizeSpace(String(value || ""))
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
 }
 
 async function reviewLowConfidenceBatchDecision(candidate, classification, settings) {
@@ -281,11 +407,13 @@ async function reviewLowConfidenceBatchDecision(candidate, classification, setti
       settings,
       { existingRule: candidate.existingRule }
     );
+    const journalName = normalizeJournalNameForContext(candidate.context, reviewed.journalName || classification.journalName);
     return {
       ...classification,
       isJournal: Boolean(reviewed.isJournal),
       confidence: clampConfidence(reviewed.confidence),
-      journalName: sanitizeFolderName(reviewed.journalName || classification.journalName),
+      journalName,
+      sourceGroupKey: deriveSourceGroupKey(candidate.context, journalName),
       sourceKey: classification.sourceKey,
       sourceType: classification.sourceType,
       academicTags: normalizeAcademicTags(reviewed.topicTags || reviewed.academicTags || reviewed.tags || classification.academicTags),

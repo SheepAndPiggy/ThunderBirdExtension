@@ -9,12 +9,21 @@ setText("processed", stats.processed ?? 0);
 setText("copied", stats.copied ?? 0);
 setText("pending", Object.keys(state.pendingConfirmations || {}).length);
 setText("digestGenerated", stats.digestGenerated ?? 0);
-setText("lastError", stats.lastError || "");
+renderLastError(stats.lastError || "");
 restoreActiveScan(state);
 restoreActiveDigest(state);
 
 document.getElementById("open-options").addEventListener("click", () => {
   messenger.runtime.openOptionsPage();
+});
+
+document.getElementById("clear-error").addEventListener("click", async () => {
+  try {
+    await messenger.runtime.sendMessage({ type: "clear-last-error" });
+    renderLastError("");
+  } catch (error) {
+    setText("status", `清除错误失败：${error.message || error}`);
+  }
 });
 
 document.getElementById("run-digest").addEventListener("click", async () => {
@@ -37,6 +46,9 @@ document.getElementById("run-digest").addEventListener("click", async () => {
     stopDigestProgressPolling();
     setDigestRunning(false);
     activeDigestJobId = null;
+    if (result.status === "generated" || result.status === "already-generated" || result.status === "skipped-empty") {
+      renderLastError("");
+    }
     setText("status", renderDigestResult(result));
   } catch (error) {
     stopDigestProgressPolling();
@@ -98,6 +110,7 @@ document.getElementById("scan-folder").addEventListener("click", async () => {
     stopScanProgressPolling();
     setScanRunning(false);
     activeScanJobId = null;
+    renderLastError("");
     setText(
       "status",
       `${result.cancelled ? "扫描已中断" : "扫描完成"}：${result.folderName}，共 ${result.scanned} 封，AI批次 ${result["ai-batches"] || 0}，AI忽略 ${result["ignored-ai"] || 0}，新规则 ${result["created-rule"]}，按规则 ${result["rule-applied"]}，待确认 ${result.pending}，复制失败 ${result["copy-failed"]}，失败 ${result.failed}`
@@ -112,6 +125,11 @@ document.getElementById("scan-folder").addEventListener("click", async () => {
 
 function setText(id, value) {
   document.getElementById(id).textContent = value;
+}
+
+function renderLastError(value) {
+  setText("lastError", value || "");
+  document.getElementById("error-row").hidden = !value;
 }
 
 function setScanRunning(running) {

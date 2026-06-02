@@ -91,8 +91,9 @@ export function classifyWithHeuristics(context) {
   score += /\b(newsletter|marketing|sale|discount|receipt|invoice)\b/i.test(combined) ? -0.15 : 0;
 
   const confidence = Math.max(0, Math.min(0.98, Number(score.toFixed(2))));
-  const journalName = inferJournalName(context);
+  const journalName = normalizeJournalNameForContext(context, inferJournalName(context));
   const source = deriveSourceKey(context);
+  const sourceGroupKey = deriveSourceGroupKey(context, journalName);
   const academicTags = inferAcademicTags(combined);
 
   return {
@@ -101,6 +102,7 @@ export function classifyWithHeuristics(context) {
     journalName,
     sourceKey: source.sourceKey,
     sourceType: source.sourceType,
+    sourceGroupKey,
     reason: buildReason(matchedKeywords, dois.length, domain),
     academicTags,
     importance: inferImportance(confidence, academicTags, combined),
@@ -113,17 +115,21 @@ export async function classifyWithOpenAICompatible(context, settings, options = 
     const aiResult = await classifyWithOpenAICompatibleClient(context, settings, options);
     const fallback = classifyWithHeuristics(context);
     const source = deriveSourceKey(context);
+    const journalName = normalizeJournalNameForContext(context, aiResult.journalName || fallback.journalName);
     let classification = {
       isJournal: Boolean(aiResult.isJournal),
       confidence: clampConfidence(aiResult.confidence),
-      journalName: sanitizeFolderName(aiResult.journalName || fallback.journalName),
+      journalName,
       sourceKey: source.sourceKey,
       sourceType: source.sourceType,
+      sourceGroupKey: deriveSourceGroupKey(context, journalName),
       reason: aiResult.reason || "AI 分类",
       academicTags: normalizeAcademicTags(aiResult.topicTags || aiResult.academicTags || aiResult.tags || fallback.academicTags),
       importance: normalizeImportance(aiResult.importance, aiResult.confidence ?? fallback.confidence),
       importanceReason: aiResult.importanceReason || ""
     };
+
+    classification = recoverAIRejectedJournalClassification(context, classification, fallback);
 
     if (shouldReviewLowConfidence(classification, settings)) {
       classification = await reviewLowConfidenceClassification(context, classification, settings, options);
@@ -139,11 +145,13 @@ export async function classifyWithOpenAICompatible(context, settings, options = 
 async function reviewLowConfidenceClassification(context, classification, settings, options) {
   try {
     const reviewed = await reviewLowConfidenceWithOpenAICompatibleClient(context, classification, settings, options);
+    const journalName = normalizeJournalNameForContext(context, reviewed.journalName || classification.journalName);
     return {
       ...classification,
       isJournal: Boolean(reviewed.isJournal),
       confidence: clampConfidence(reviewed.confidence),
-      journalName: sanitizeFolderName(reviewed.journalName || classification.journalName),
+      journalName,
+      sourceGroupKey: deriveSourceGroupKey(context, journalName),
       academicTags: normalizeAcademicTags(reviewed.topicTags || reviewed.academicTags || reviewed.tags || classification.academicTags),
       importance: normalizeImportance(reviewed.importance, reviewed.confidence ?? classification.confidence),
       importanceReason: reviewed.importanceReason || classification.importanceReason || "",
@@ -187,6 +195,164 @@ export function deriveSourceKey(context) {
     sourceKey: `heuristic:${normalizeSpace(context.header.author || "unknown").toLowerCase()}`,
     sourceType: "heuristic"
   };
+}
+
+export function deriveSourceGroupKey(context, journalName = "") {
+  const domain = extractDomain([
+    getHeader(context.headers, "sender"),
+    getAllHeaderValues(context.headers, ["from"])[0],
+    context.header.author || "",
+    getHeader(context.headers, "list-id")
+  ].join(" "));
+  return buildSourceGroupKey(normalizeJournalNameForContext(context, journalName || inferJournalName(context)), domain);
+}
+
+export function buildSourceGroupKey(journalName = "", domain = "") {
+  const normalizedJournal = normalizeJournalGroupName(journalName);
+  const normalizedDomain = normalizeSpace(domain).toLowerCase();
+  if (normalizedJournal && normalizedDomain) {
+    return `journal-domain:${normalizedJournal}@${normalizedDomain}`;
+  }
+  if (normalizedJournal) {
+    return `journal:${normalizedJournal}`;
+  }
+  return "";
+}
+
+export function normalizeJournalNameForContext(context, journalName = "") {
+  const cleaned = sanitizeFolderName(journalName || inferJournalName(context));
+  const sourceText = [
+    context.header?.subject || "",
+    context.header?.author || "",
+    getHeader(context.headers || {}, "from"),
+    getHeader(context.headers || {}, "sender"),
+    getHeader(context.headers || {}, "list-id")
+  ].join(" ");
+  const domain = extractDomain(sourceText);
+
+  const knownAipJournal = isAipPublishingSource(sourceText, domain)
+    ? extractKnownAipJournal(sourceText)
+    : "";
+  if (knownAipJournal && shouldPreferKnownAipJournal(cleaned)) {
+    return knownAipJournal;
+  }
+
+  if (isAipPublishingSource(sourceText, domain) && shouldUseAipPublisherFolder(cleaned, sourceText)) {
+    return "AIP Publishing";
+  }
+
+  return cleaned;
+}
+
+export function recoverAIRejectedJournalClassification(context, classification, fallback = classifyWithHeuristics(context)) {
+  if (classification.isJournal || !isRecoverableAipJournalContext(context, fallback)) {
+    return classification;
+  }
+
+  const journalName = normalizeJournalNameForContext(context, fallback.journalName || classification.journalName || "AIP Publishing");
+  return {
+    ...classification,
+    isJournal: true,
+    confidence: Math.max(Number(classification.confidence) || 0, Number(fallback.confidence) || 0, 0.68),
+    journalName,
+    sourceGroupKey: deriveSourceGroupKey(context, journalName),
+    reason: `${classification.reason || "AI 判定为忽略"}；本地复核：AIP/Scitation 邮件包含明确期刊论文推送信号`,
+    academicTags: fallback.academicTags?.length ? fallback.academicTags : classification.academicTags,
+    importance: fallback.importance || classification.importance,
+    importanceReason: fallback.importanceReason || classification.importanceReason || "AIP/Scitation 期刊推送本地复核"
+  };
+}
+
+function normalizeJournalGroupName(value) {
+  return normalizeSpace(String(value || ""))
+    .toLowerCase()
+    .replace(/\b(alert|alerts|table of contents|toc|contents alert|issue alert|new issue|latest articles|current issue)\b/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function isAipPublishingSource(sourceText, domain) {
+  return /aip publishing|scitation/i.test(sourceText)
+    || /(^|\.)aip\.org$/i.test(domain)
+    || /(^|\.)scitation\.org$/i.test(domain);
+}
+
+function isRecoverableAipJournalContext(context, fallback) {
+  const sourceText = [
+    context.header?.subject || "",
+    context.header?.author || "",
+    context.headersSummary || "",
+    context.textExcerpt || "",
+    context.htmlTextExcerpt || "",
+    getHeader(context.headers || {}, "from"),
+    getHeader(context.headers || {}, "sender"),
+    getHeader(context.headers || {}, "list-id")
+  ].join("\n");
+  const domain = extractDomain(sourceText);
+  if (!isAipPublishingSource(sourceText, domain)) {
+    return false;
+  }
+
+  const hasArticleSignal = /\b(table of contents|latest articles|new articles|articles in press|research article|review article|doi|abstract|full text|available online|scitation)\b/i.test(sourceText)
+    || /\b10\.\d{4,9}\/[-._;()/:a-z0-9]+\b/i.test(sourceText);
+  const hasStrongNonJournalSignal = /\b(editorial acknowledgment|submission status|review invitation|invoice|receipt|webinar|conference|job alert|account notice|password)\b/i.test(sourceText);
+  if (hasStrongNonJournalSignal && !/\b10\.\d{4,9}\//i.test(sourceText)) {
+    return false;
+  }
+  return Boolean(fallback?.isJournal) || (Number(fallback?.confidence) || 0) >= 0.35 || hasArticleSignal;
+}
+
+function shouldUseAipPublisherFolder(journalName, sourceText) {
+  const normalized = normalizeSpace(journalName).toLowerCase();
+  if (!normalized || normalized === "unknown journal") {
+    return true;
+  }
+  if (/aip publishing|scitation|topic alert|newsletter|email alert|alerts?|research update/i.test(journalName)) {
+    return true;
+  }
+  if (isLikelyAipTopicName(normalized) && !containsKnownAipJournal(sourceText)) {
+    return true;
+  }
+  return false;
+}
+
+function shouldPreferKnownAipJournal(journalName) {
+  return !journalName
+    || /aip publishing|scitation|topic alert|newsletter|email alert|alerts?|research update/i.test(journalName)
+    || isLikelyAipTopicName(normalizeSpace(journalName).toLowerCase());
+}
+
+function isLikelyAipTopicName(value) {
+  return /^(physics|applied physics|chemical physics|materials|materials science|optics|photonics|energy|plasma|fluid|fluids|acoustics|quantum|biophysics|engineering|mathematics|computational physics|soft matter|nanotechnology|semiconductors|magnetism|medical physics)$/i.test(value);
+}
+
+function containsKnownAipJournal(value) {
+  return Boolean(extractKnownAipJournal(value));
+}
+
+function extractKnownAipJournal(value) {
+  const journals = [
+    "Applied Physics Letters",
+    "Journal of Applied Physics",
+    "Journal of Chemical Physics",
+    "Physics of Fluids",
+    "Physics of Plasmas",
+    "APL Materials",
+    "APL Photonics",
+    "Chaos",
+    "Biomicrofluidics",
+    "Review of Scientific Instruments",
+    "Journal of Renewable and Sustainable Energy",
+    "Low Temperature Physics",
+    "Medical Physics",
+    "Journal of Laser Applications"
+  ];
+  const text = String(value || "");
+  return journals.find((journal) => new RegExp(`\\b${escapeRegExp(journal)}\\b`, "i").test(text)) || "";
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function inferJournalName(context) {

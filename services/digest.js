@@ -1,5 +1,5 @@
 import { getState, rememberGeneratedDigest, updateStats } from "../shared/storage.js";
-import { escapeHtml, htmlToText, normalizeSpace, stableHash, truncate, ymd } from "../shared/text.js";
+import { escapeHtml, normalizeSpace, stableHash, truncate, ymd } from "../shared/text.js";
 import {
   createSummarizer,
   extractPapersWithOpenAICompatibleClient,
@@ -18,6 +18,7 @@ const DOI_PATTERN = /\b10\.\d{4,9}\/[-._;()/:a-z0-9]+\b/gi;
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"')]+/gi;
 const EVENT_PATTERN = /(webinar|conference|seminar|workshop|call for papers|cfp|symposium|registration|register now|submit your abstract|abstract deadline|submission deadline|讲座|会议|研讨会|征稿|截稿|注册)/i;
 const EVENT_EXCLUSION_PATTERN = /\b(journal alert|issue alert|contents alert|table of contents|latest articles|new articles|articles in press|available online|research article|review article)\b/i;
+const AI_PAPER_SUMMARY_THRESHOLD = 0.55;
 
 export async function runDailyDigest(settings, targetDate = getYesterday(), onProgress = null) {
   const state = await getState();
@@ -32,6 +33,7 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
     total: 0
   });
   if (state.generatedDigests[dateKey]) {
+    await updateStats({ lastError: "" });
     return {
       status: "already-generated",
       dateKey,
@@ -72,7 +74,6 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
   const enricher = new PaperEnricher();
   const ranker = new InterestRanker();
   let processedMessages = 0;
-  let summarizedPapers = 0;
 
   for (const message of uniqueMessages) {
     if (await isDigestCancelled(onProgress)) {
@@ -107,15 +108,6 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
       }
       const enriched = await enricher.enrich(paper, settings);
       enriched.relevanceScore = scorePaper(enriched, settings);
-      await reportDigestProgress(onProgress, {
-        phase: "summarize",
-        dateKey,
-        processed: summarizedPapers,
-        total: Math.max(summarizedPapers + parsedPapers.length, papersByKey.size + parsedPapers.length),
-        paperCount: papersByKey.size
-      });
-      enriched.summary = await summarizePaperSafely(summarizer, enriched, settings);
-      summarizedPapers += 1;
       papersByKey.set(paperIdentity(enriched), enriched);
     }
 
@@ -125,7 +117,27 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
     }
   }
 
-  const papers = await ranker.rank([...papersByKey.values()], settings);
+  let papers = await ranker.rank([...papersByKey.values()], settings);
+  const visiblePaperKeys = getPrimaryPaperKeysForDigest(papers);
+  let summarizedPapers = 0;
+  for (let index = 0; index < papers.length; index++) {
+    if (await isDigestCancelled(onProgress)) {
+      return { status: "cancelled", cancelled: true, dateKey, messageCount: uniqueMessages.length, paperCount: papers.length };
+    }
+    if (!visiblePaperKeys.has(paperIdentity(papers[index]))) {
+      papers[index].summary = "";
+      continue;
+    }
+    await reportDigestProgress(onProgress, {
+      phase: "summarize",
+      dateKey,
+      processed: summarizedPapers + 1,
+      total: visiblePaperKeys.size,
+      paperCount: papers.length
+    });
+    papers[index].summary = await summarizePaperSafely(summarizer, papers[index], settings, { forceAI: true });
+    summarizedPapers += 1;
+  }
   if (!papers.length && !settings.generateEmptyDigest) {
     await updateStats({ lastError: "", digestGenerated: state.stats.digestGenerated });
     return { status: "skipped-empty", dateKey, messageCount: uniqueMessages.length };
@@ -186,6 +198,7 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
   });
 
   let imported = false;
+  let alreadyExists = false;
   try {
     const file = new File([eml], `academic-digest-${dateKey}.eml`, {
       type: "message/rfc822"
@@ -196,9 +209,10 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
     });
     imported = true;
   } catch (error) {
-    if (!String(error?.message || error).includes("Message-ID")) {
+    if (!isDuplicateDigestImportError(error)) {
       throw error;
     }
+    alreadyExists = true;
     console.info("Digest already exists for", dateKey);
   }
 
@@ -218,7 +232,7 @@ export async function runDailyDigest(settings, targetDate = getYesterday(), onPr
   }
 
   return {
-    status: "generated",
+    status: alreadyExists ? "already-generated" : "generated",
     dateKey,
     messageCount: uniqueMessages.length,
     paperCount: papers.length,
@@ -262,19 +276,16 @@ async function extractPapersFromMessage(context, journal, settings) {
   if (shouldUseAIPaperExtraction(settings)) {
     try {
       const result = await extractPapersWithOpenAICompatibleClient(context, journal, settings);
-      const papers = normalizeAIPapers(result?.papers || [], context, journal);
-      if (papers.length) {
-        return papers;
-      }
+      return normalizeAIPapers(result?.papers || [], context, journal);
     } catch (error) {
-      console.warn("AI paper extraction failed; falling back to local parser.", {
+      console.warn("AI paper extraction failed; no local paper extraction will be used.", {
         subject: context.header.subject,
         journal,
         error
       });
     }
   }
-  return parsePapersFromMessageLocally(context, journal);
+  return [];
 }
 
 function shouldUseAIPaperExtraction(settings) {
@@ -305,68 +316,18 @@ function normalizeAIPapers(items, context, journal) {
   return dedupeBy(result, paperIdentity);
 }
 
-function parsePapersFromMessageLocally(context, journal) {
-  const text = context.text || htmlToText(context.html);
-  const lines = text.split(/\n+/).map(normalizeSpace).filter((line) => line.length > 8);
-  const dois = Array.from(new Set(text.match(DOI_PATTERN) || []));
-  const urls = Array.from(new Set(text.match(URL_PATTERN) || []));
-  const papers = [];
-  const source = buildSourceMetadata(context);
-
-  for (const doi of dois) {
-    const index = lines.findIndex((line) => line.toLowerCase().includes(doi.toLowerCase()));
-    const title = findNearestTitle(lines, index) || context.header.subject || doi;
-    papers.push({
-      title,
-      authors: findNearestAuthors(lines, index),
-      journal,
-      date: context.header.date || "",
-      doi,
-      url: urls.find((url) => url.toLowerCase().includes(doi.toLowerCase())) || "",
-      abstract: findAbstract(lines, index),
-      ...source
-    });
-  }
-
-  if (!papers.length && classifyWithHeuristics(context).confidence >= 0.45) {
-    const candidateTitles = findTitleCandidates(lines);
-    for (const title of candidateTitles.slice(0, 8)) {
-      if (!isLikelyPaperTitle(title, context)) {
-        continue;
-      }
-      papers.push({
-        title,
-        authors: "",
-        journal,
-        date: context.header.date || "",
-        doi: "",
-        url: urls[0] || "",
-        abstract: truncate(context.textExcerpt, 360),
-        ...source
-      });
-    }
-  }
-
-  if (!papers.length && classifyWithHeuristics(context).confidence >= 0.45) {
-    const title = cleanupDigestTitle(context.header.subject || "");
-    if (isLikelyPaperTitle(title, context)) {
-      papers.push({
-        title,
-        authors: "",
-        journal,
-        date: context.header.date || "",
-        doi: "",
-        url: urls[0] || "",
-        abstract: truncate(context.textExcerpt, 360),
-        ...source
-      });
-    }
-  }
-
-  return papers;
+function isDuplicateDigestImportError(error) {
+  const message = String(error?.message || error).toLowerCase();
+  return message.includes("destination folder already contains a message")
+    || message.includes("already contains a message with id")
+    || message.includes("message-id")
+    || message.includes("duplicate message");
 }
 
-async function summarizePaperSafely(summarizer, paper, settings) {
+async function summarizePaperSafely(summarizer, paper, settings, options = {}) {
+  if (shouldUseAIPaperSummary(settings) && !options.forceAI && !isImportantPaperForAISummary(paper)) {
+    return new MockSummarizer().summarizePaper(paper, settings);
+  }
   try {
     return await summarizer.summarizePaper(paper, settings);
   } catch (error) {
@@ -376,6 +337,15 @@ async function summarizePaperSafely(summarizer, paper, settings) {
     });
     return new MockSummarizer().summarizePaper(paper, settings);
   }
+}
+
+function shouldUseAIPaperSummary(settings) {
+  return settings.aiProvider === "openai-compatible" && settings.allowRemoteAI;
+}
+
+function isImportantPaperForAISummary(paper) {
+  return (Number(paper.relevanceScore) || 0) >= AI_PAPER_SUMMARY_THRESHOLD
+    || /\b(review|survey|benchmark|dataset|breakthrough|editor'?s choice|featured)\b/i.test(`${paper.title} ${paper.abstract}`);
 }
 
 async function buildDigestOverview({ papers, dateKey, periodDays, messageCount, journalCount, settings }) {
@@ -409,34 +379,60 @@ function normalizeDigestOverview(result, papers, messageCount, journalCount) {
   };
 }
 
+function pickJournalDiverseHighlights(papers, limit) {
+  const selected = [];
+  const seenJournals = new Set();
+  for (const paper of papers) {
+    const journal = paper.journal || "未知期刊";
+    if (seenJournals.has(journal)) {
+      continue;
+    }
+    selected.push(paper);
+    seenJournals.add(journal);
+    if (selected.length >= limit) {
+      return selected;
+    }
+  }
+  for (const paper of papers) {
+    if (!selected.includes(paper)) {
+      selected.push(paper);
+    }
+    if (selected.length >= limit) {
+      break;
+    }
+  }
+  return selected;
+}
+
+function summarizeJournalsForOverview(papers) {
+  const grouped = [...groupBy(papers, (paper) => paper.journal || "未知期刊").entries()]
+    .sort(([, a], [, b]) => b.length - a.length)
+    .slice(0, 4)
+    .map(([journal, items]) => `${journal} ${items.length} 篇`);
+  return grouped.length ? `主要来源包括 ${grouped.join("、")}。` : "";
+}
+
 function buildLocalDigestOverview(papers, messageCount, journalCount) {
   const highlighted = papers.filter(isHighlightedPaper);
-  const topPapers = highlighted.length ? highlighted : papers.slice(0, 5);
+  const topPapers = pickJournalDiverseHighlights(highlighted.length ? highlighted : papers, 5);
   const themes = inferDigestThemes(papers);
+  const journalSummary = summarizeJournalsForOverview(papers);
   const summary = papers.length
-    ? `本期共整理 ${journalCount} 个期刊来源、${messageCount} 封推送邮件，识别出 ${papers.length} 个论文条目，其中 ${highlighted.length} 个条目与当前兴趣画像或重要关键词匹配度较高。主要方向包括${themes.slice(0, 3).join("、") || "若干交叉研究主题"}。`
+    ? `本期按期刊来源分别整理：共检查 ${journalCount} 个期刊来源、${messageCount} 封推送邮件，识别出 ${papers.length} 个论文条目，其中 ${highlighted.length} 个条目与当前兴趣画像或重要关键词匹配度较高。各期刊推送彼此独立，下面按日期和期刊分别展示；${journalSummary}`
     : `本期共检查 ${messageCount} 封推送邮件，暂未识别到可纳入简报的论文条目。`;
   return {
     summary,
     themes,
-    highlights: topPapers.slice(0, 5).map((paper) => `${paper.title}（${paper.journal || "未知期刊"}，相关度 ${paper.relevanceScore ?? 0}）`)
+    highlights: topPapers.map((paper) => `${paper.journal || "未知期刊"}：${paper.title}（相关度 ${paper.relevanceScore ?? 0}）`)
   };
 }
 
 function inferDigestThemes(papers) {
-  const candidates = [
-    ["数值计算与仿真", /navier|stokes|finite|simulation|numerical|computational|solver|mesh|time[- ]step/i],
-    ["人工智能与机器学习", /machine learning|deep learning|neural|transformer|language model|llm|agent|recommendation/i],
-    ["生物医学与健康", /biomedical|clinical|medical|disease|patient|protein|genomic|cell/i],
-    ["数据集与基准", /dataset|benchmark|corpus|evaluation|leaderboard/i],
-    ["综述与方法", /review|survey|method|framework|approach|algorithm/i],
-    ["能源与材料", /energy|battery|material|catalyst|thermal|heat|mass transfer/i]
-  ];
-  const haystack = papers.map((paper) => `${paper.title} ${paper.abstract} ${paper.summary}`).join("\n");
-  const themes = candidates
-    .filter(([, pattern]) => pattern.test(haystack))
-    .map(([label]) => label);
-  return themes.length ? themes.slice(0, 6) : ["重点论文更新", "跨学科研究动态"];
+  const journalNames = [...new Set(papers.map((paper) => paper.journal).filter(Boolean))];
+  if (journalNames.length) {
+    return journalNames.slice(0, 6);
+  }
+  return ["按期刊分组", "独立推送整理"];
 }
 
 async function buildDigestGlossary({ papers, overview, settings }) {
@@ -594,7 +590,7 @@ function renderDigestHtml({ dateKey, range, periodDays, messageCount, journalCou
 
 function renderOverview(overview, glossary, renderContext) {
   return `<section class="overview">
-    <h2>本期概览</h2>
+    <h2>本期概览（按期刊独立整理）</h2>
     <p>${linkGlossaryTerms(overview.summary || "", glossary, renderContext)}</p>
     ${overview.themes?.length ? `<div class="chips">${overview.themes.map((theme) => `<span class="chip">${escapeHtml(theme)}</span>`).join("")}</div>` : ""}
     ${overview.highlights?.length ? `<ul>${overview.highlights.map((item) => `<li>${linkGlossaryTerms(item, glossary, renderContext)}</li>`).join("")}</ul>` : ""}
@@ -637,8 +633,7 @@ function renderDateGroups(dateGroups, glossary, renderContext) {
 }
 
 function renderJournalSection(group, glossary, renderContext) {
-  const highlighted = group.papers.filter(isHighlightedPaper);
-  const primary = highlighted.length ? highlighted : group.papers.slice(0, Math.min(2, group.papers.length));
+  const primary = selectPrimaryPapers(group.papers);
   const primaryKeys = new Set(primary.map(paperIdentity));
   const hidden = group.papers.filter((paper) => !primaryKeys.has(paperIdentity(paper)));
 
@@ -904,6 +899,23 @@ function comparePapersForDigest(a, b) {
   return (Number(b.relevanceScore) || 0) - (Number(a.relevanceScore) || 0);
 }
 
+function getPrimaryPaperKeysForDigest(papers) {
+  const keys = new Set();
+  for (const dateGroup of groupPapersByDateAndJournal(papers)) {
+    for (const journalGroup of dateGroup.journals) {
+      for (const paper of selectPrimaryPapers(journalGroup.papers)) {
+        keys.add(paperIdentity(paper));
+      }
+    }
+  }
+  return keys;
+}
+
+function selectPrimaryPapers(papers) {
+  const highlighted = papers.filter(isHighlightedPaper);
+  return highlighted.length ? highlighted : papers.slice(0, Math.min(2, papers.length));
+}
+
 function isHighlightedPaper(paper) {
   return Boolean(paper.relevant)
     || (Number(paper.relevanceScore) || 0) >= 0.35
@@ -920,59 +932,89 @@ function paperIdentity(paper) {
   return `title:${normalizeSpace(paper.title).toLowerCase()}`;
 }
 
-function findTitleCandidates(lines) {
-  const rejected = /^(abstract|doi|http|view article|full text|pdf|unsubscribe|manage alerts|table of contents|volume|issue|articles in press|latest articles)$/i;
-  const candidates = [];
-  for (const line of lines) {
-    const cleaned = cleanupDigestTitle(line);
-    if (cleaned.length < 18 || cleaned.length > 180) {
-      continue;
-    }
-    if (rejected.test(cleaned) || /unsubscribe|privacy policy|cookie|copyright|all rights reserved/i.test(cleaned)) {
-      continue;
-    }
-    if (/^(by|authors?|pages?|published|available online)\b/i.test(cleaned)) {
-      continue;
-    }
-    const hasTitleShape = /[a-zA-Z].*[a-zA-Z]/.test(cleaned)
-      && !/[{}<>]/.test(cleaned)
-      && cleaned.split(/\s+/).length >= 4;
-    if (hasTitleShape && !candidates.includes(cleaned)) {
-      candidates.push(cleaned);
-    }
-  }
-  return candidates;
-}
-
 function cleanupDigestTitle(value) {
   return normalizeSpace(String(value || "")
     .replace(/\s*\|\s*.*$/g, "")
-    .replace(/^(new article|article alert|research article|original article|review article)\s*[:\-]\s*/i, "")
+    .replace(/^(new article|article alert|research article|original article|review article|short communication|case report)\s*[:\-]\s*/i, "")
+    .replace(/^\d+\.\s+/, "")
     .replace(/\s+(abstract|full text|pdf)$/i, ""));
 }
 
 function isLikelyPaperTitle(title, context) {
   const cleaned = normalizeSpace(title);
-  if (cleaned.length < 12 || cleaned.length > 240) {
+  if (!hasPaperTitleShape(cleaned) || isRejectedPaperTitle(cleaned)) {
     return false;
   }
   const subject = normalizeSpace(context.header.subject || "").toLowerCase();
   const lower = cleaned.toLowerCase();
   if (lower === subject) {
-    return !isAlertLikeTitle(cleaned);
-  }
-  if (isAlertLikeTitle(cleaned)) {
     return false;
   }
-  if (/unsubscribe|manage alerts|privacy policy|table of contents|latest articles|articles in press|current issue|volume \d+|issue \d+/i.test(cleaned)) {
-    return false;
-  }
-  return /[a-zA-Z]/.test(cleaned) && cleaned.split(/\s+/).length >= 3;
+  return true;
 }
 
 function isAlertLikeTitle(value) {
   return /^(alert|alerts|e-?toc|toc|table of contents|contents alert|issue alert|journal alert)\b/i.test(value)
-    || /\b(alert|table of contents|contents alert|issue alert|new issue|latest articles)\b/i.test(value);
+    || /\b(alert|table of contents|contents alert|issue alert|new issue|latest articles|new articles available|articles available|current issue|in this issue)\b/i.test(value);
+}
+
+function hasPaperTitleShape(value) {
+  const cleaned = normalizeSpace(value);
+  if (isLikelyAuthorList(cleaned)) {
+    return false;
+  }
+  if (cleaned.length < 18 || cleaned.length > 220) {
+    return false;
+  }
+  if (!/[A-Za-z]/.test(cleaned) || /[{}<>]/.test(cleaned)) {
+    return false;
+  }
+  const words = cleaned.split(/\s+/);
+  if (words.length < 4) {
+    return false;
+  }
+  const alphaWords = words.filter((word) => /[A-Za-z]{2,}/.test(word)).length;
+  return alphaWords >= 3;
+}
+
+function isRejectedPaperTitle(value) {
+  const cleaned = normalizeSpace(value);
+  return isAlertLikeTitle(cleaned)
+    || isLikelyAuthorList(cleaned)
+    || /^(abstract|doi|http|view article|full text|pdf|unsubscribe|manage alerts|table of contents|volume|issue|articles in press|latest articles|untitled document)$/i.test(cleaned)
+    || /^(by|authors?|pages?|published|available online|publication date|article info|recommended articles?)\b/i.test(cleaned)
+    || /\b(unsupported browser|cookie|privacy policy|copyright|all rights reserved|sign in|register|manage alerts|email alert|view in browser|science direct|sciencedirect|crossmark|publisher correction)\b/i.test(cleaned)
+    || /^(alert|journal alert|contents alert|issue alert)\s*:/i.test(cleaned)
+    || /^journal of .+:\s*alert\b/i.test(cleaned)
+    || /^alert:\s*journal of /i.test(cleaned);
+}
+
+function isLikelyAuthorList(value) {
+  const cleaned = normalizeSpace(value)
+    .replace(/\b(and|与|和)\b/gi, ",")
+    .replace(/\s*\d+(?:,\d+)*\s*/g, " ")
+    .replace(/\s+/g, " ");
+  const parts = cleaned.split(/\s*,\s*/).filter(Boolean);
+  if (parts.length < 3) {
+    return false;
+  }
+  const nameLikeCount = parts.filter(isNameLikePart).length;
+  const titleSignal = /\b(of|for|with|without|using|based|towards?|toward|via|from|into|through|between|under|over|analysis|model|method|study|effect|effects|system|systems|simulation|algorithm|approach|framework|learning|neural|quantum|fluid|plasma|physics|chemical|material|energy|equation|equations)\b/i.test(cleaned);
+  return nameLikeCount >= Math.max(3, Math.ceil(parts.length * 0.75)) && !titleSignal;
+}
+
+function isNameLikePart(value) {
+  const cleaned = normalizeSpace(value)
+    .replace(/\b(orcid|phd|md|prof|dr)\b\.?/gi, "")
+    .replace(/[.;:]+$/g, "");
+  if (!cleaned || cleaned.length > 48) {
+    return false;
+  }
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  if (tokens.length < 1 || tokens.length > 4) {
+    return false;
+  }
+  return tokens.every((token) => /^[A-Z][A-Za-z.'-]*$/.test(token) || /^[A-Z]\.?$/.test(token));
 }
 
 function normalizeDoi(value) {
@@ -1001,39 +1043,6 @@ function buildSourceMessageUrl(paper) {
     return "";
   }
   return `mid:${messageId}`;
-}
-
-function findNearestTitle(lines, index) {
-  const start = Math.max(0, index - 5);
-  for (let i = index; i >= start; i--) {
-    const line = lines[i] || "";
-    if (line.length >= 12 && line.length <= 180 && !/doi|http|abstract/i.test(line)) {
-      return line;
-    }
-  }
-  return "";
-}
-
-function findNearestAuthors(lines, index) {
-  const end = Math.min(lines.length - 1, index + 3);
-  for (let i = Math.max(0, index - 2); i <= end; i++) {
-    const line = lines[i] || "";
-    if (/(,| and |;).{3,}/i.test(line) && !/doi|http|abstract/i.test(line)) {
-      return line;
-    }
-  }
-  return "";
-}
-
-function findAbstract(lines, index) {
-  const end = Math.min(lines.length, index + 8);
-  for (let i = Math.max(0, index - 1); i < end; i++) {
-    const line = lines[i] || "";
-    if (/abstract|summary/i.test(line)) {
-      return lines.slice(i, Math.min(lines.length, i + 3)).join(" ");
-    }
-  }
-  return "";
 }
 
 function periodRange(endDate, periodDays) {

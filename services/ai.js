@@ -35,7 +35,7 @@ export class MockSummarizer {
 export class OpenAICompatibleClient {
   constructor(settings) {
     this.settings = settings;
-    this.baseUrl = settings.aiBaseUrl || DEFAULT_SETTINGS.aiBaseUrl;
+    this.baseUrl = DEFAULT_SETTINGS.aiBaseUrl;
     this.apiKey = settings.aiApiKey;
   }
 
@@ -95,6 +95,7 @@ export class OpenAICompatibleClient {
     const existingRule = options.existingRule
       ? {
         sourceKey: options.existingRule.sourceKey,
+        sourceGroupKey: options.existingRule.sourceGroupKey || "",
         journalName: options.existingRule.journalName,
         folderId: options.existingRule.folderId,
         confidence: options.existingRule.confidence,
@@ -110,6 +111,8 @@ export class OpenAICompatibleClient {
           "Return only valid JSON with keys: isJournal, confidence, journalName, sourceKey, reason, topicTags, importance, importanceReason.",
           "confidence must be a number from 0 to 1.",
           "journalName must be short and suitable as a mail folder name.",
+          "journalName must be the actual journal/publication name, not a publisher name, marketing topic, subject area, alert type, or newsletter title.",
+          "For AIP Publishing or Scitation topic alerts that do not clearly identify one journal, use journalName exactly 'AIP Publishing' and put the topic in topicTags.",
           "sourceKey should be empty if you cannot identify a stable source.",
           "topicTags must be 1-5 short academic labels such as review, dataset, benchmark, method, application, preprint, table-of-contents, special-issue, AI, NLP, physics, mathematics, medicine.",
           "importance must be one of high, medium, low, based on article density, user interest match, relevance, and urgency.",
@@ -147,6 +150,8 @@ export class OpenAICompatibleClient {
           "An existingRule is only a folder hint for that candidate; it must not override the content of the specific email.",
           "Be strict: isJournal=true only for journal alert / table-of-contents / new issue / latest articles / articles-in-press emails that contain or clearly announce scholarly article listings.",
           "For journal messages, include topicTags as 1-5 short academic labels and importance as high, medium, or low.",
+          "journalName must be the actual journal/publication name, not a publisher name, marketing topic, subject area, alert type, or newsletter title.",
+          "For AIP Publishing or Scitation topic alerts that do not clearly identify one journal, use journalName exactly 'AIP Publishing', target an existing AIP Publishing folder if provided, and put the topic in topicTags.",
           "Set isJournal=false and target.mode=none for editorial acknowledgments, submission status, review invitations, account notices, invoices, promotions, conferences, jobs, generic newsletters, or publisher marketing unless the email clearly contains journal article listings.",
           "Return only valid JSON in this exact shape:",
           '{"decisions":[{"messageId":123,"isJournal":true,"confidence":0.95,"journalName":"Nature","sourceKey":"email:alerts@example.com","topicTags":["review","AI"],"importance":"high","importanceReason":"...","target":{"mode":"existing","folderId":"abc","folderName":"Nature","createFolderName":""},"reason":"..."}]}',
@@ -192,6 +197,7 @@ export class OpenAICompatibleClient {
           "You are a stricter second-pass reviewer for uncertain academic journal email classification.",
           "Return only valid JSON with keys: isJournal, confidence, journalName, sourceKey, reason, topicTags, importance, importanceReason.",
           "Use isJournal=true only if the specific email is a journal alert / table-of-contents / new issue / latest articles / articles-in-press message containing scholarly article listings.",
+          "journalName must be the actual journal/publication name. For AIP Publishing or Scitation topic alerts without a clear single journal, use journalName exactly 'AIP Publishing'.",
           "Use isJournal=false for editorial acknowledgments, submission status, review invitations, account notices, promotions, conferences, jobs, newsletters, or publisher marketing.",
           "confidence must be a number from 0 to 1.",
           "importance must be one of high, medium, low. topicTags must be short academic labels.",
@@ -224,6 +230,7 @@ export class OpenAICompatibleClient {
     }
 
     const bodyText = buildFullDigestBodyText(context);
+    const extractionHints = buildExtractionHints(bodyText);
 
     return this.createJsonChat([
       {
@@ -232,8 +239,18 @@ export class OpenAICompatibleClient {
           "You extract paper entries from one academic journal alert email.",
           "Return only valid JSON in this exact shape:",
           '{"papers":[{"title":"...","authors":"...","journal":"...","doi":"...","url":"...","abstract":"..."}]}',
-          "Extract actual scholarly paper titles only.",
-          "Do not use the email subject, alert title, journal name, section headings, volume/issue headings, unsubscribe text, or marketing text as a paper title.",
+          "Extract every actual scholarly paper entry from the entire email, not just the first few entries or the first section.",
+          "Preserve each paper title completely and verbatim. If a title is wrapped across adjacent lines, reconstruct the full title in the correct order.",
+          "Use DOI, article URL, authors, abstract, article type, and surrounding metadata only to enrich the same paper entry, not as separate paper titles.",
+          "Do not use the email subject, alert title, journal name, publisher name, section headings, volume/issue headings, 'New Articles available', 'Untitled Document', 'Available Online', unsubscribe text, or marketing text as a paper title.",
+          "Never use author lists as paper titles. A comma-separated sequence of person names such as 'Bing Yi, Long Liu, Tianci Wang, Xiang Peng, Gil-Ho Yoon' belongs in authors, not title.",
+          "A valid paper title is usually a specific research statement with at least several content words; it is not a journal alert label, not a table-of-contents label, and not a metadata line.",
+          "Do not summarize or rewrite titles. Do not drop subtitles after colon, dash, or question mark when they are part of the title.",
+          "When uncertain about authors, DOI, URL, or abstract, keep those fields empty but still include a valid title.",
+          "Use bodyText as the only source of truth. Do not infer papers that are not present in bodyText.",
+          "Before returning JSON, verify every title against bodyText: it must appear verbatim or be reconstructable from adjacent wrapped lines in the email.",
+          "If a candidate line looks like authors, metadata, date, issue information, or navigation text, exclude it even if it appears near article links.",
+          "Your JSON response is the single source of truth. Include every valid paper you can verify from bodyText.",
           "If the email contains no identifiable paper titles, return an empty papers array.",
           "Keep titles verbatim and concise. Use empty strings for missing fields."
         ].join(" ")
@@ -244,11 +261,12 @@ export class OpenAICompatibleClient {
           subject: context.header.subject || "",
           from: context.header.author || "",
           journal,
+          extractionHints,
           bodyText
         })
       }
     ], {
-      maxTokens: Math.min(6000, Math.max(1200, Math.floor((bodyText.length || 1000) / 4))),
+      maxTokens: Math.min(12000, Math.max(2500, Math.floor((bodyText.length || 1000) / 3))),
       modelTask: "paperExtraction"
     });
   }
@@ -261,9 +279,11 @@ export class OpenAICompatibleClient {
           "You write an overall Chinese summary for an academic paper digest.",
           "Return only valid JSON with keys: summary, themes, highlights.",
           "summary must be 2-4 concise Chinese sentences.",
-          "themes must be an array of 3-6 short Chinese theme labels.",
-          "highlights must be an array of 3-5 Chinese bullet strings.",
-          "Base your answer only on the provided paper metadata and user interests."
+          "Do not force unrelated journals into one shared research story.",
+          "Write as a source-by-source digest: mention that journal alerts are independent sources and summarize notable updates by journal.",
+          "themes must be an array of 3-6 short labels, preferably journal/source names or clearly separate topic buckets.",
+          "highlights must be an array of 3-5 Chinese bullet strings. Prefix each highlight with the journal name when possible.",
+          "Base your answer only on the provided paper metadata and user interests. Do not invent cross-journal connections."
         ].join(" ")
       },
       {
@@ -332,6 +352,15 @@ function buildFullDigestBodyText(context) {
   const text = normalizeSpace(context.text || "");
   const htmlText = normalizeSpace(htmlToText(context.html || ""));
   return htmlText.length > text.length ? htmlText : text;
+}
+
+function buildExtractionHints(bodyText) {
+  const text = String(bodyText || "");
+  return {
+    doiCount: (text.match(/\b10\.\d{4,9}\/[-._;()/:a-z0-9]+\b/gi) || []).length,
+    articleMarkerCount: (text.match(/\b(research article|review article|article|abstract|doi|full text|pdf|available online)\b/gi) || []).length,
+    likelyLongToc: text.length > 8000
+  };
 }
 
 export class OpenAICompatibleSummarizer {

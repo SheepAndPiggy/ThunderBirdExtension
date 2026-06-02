@@ -93,7 +93,7 @@ The script validates the manifest JSON, checks required files, and verifies requ
 
 ## Next TODO
 
-- Implement the OpenAI-compatible client after the API details are decided.
+- Expand DeepSeek/OpenAI-compatible runtime checks with a real Thunderbird test profile.
 - Add optional notifications for repeated folder, import, or network errors.
 - Add publisher-specific paper parsers for common journal templates.
 - Add richer tests with a JS runtime or Thunderbird extension test harness.

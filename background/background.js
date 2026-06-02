@@ -20,6 +20,7 @@ import {
   applyRule
 } from "../services/organizer.js";
 import { nextDigestDelayMinutes, runDailyDigest } from "../services/digest.js";
+import { reconstructRulesFromJournalFolders } from "../services/ruleReconstruction.js";
 
 const DIGEST_ALARM = "academic-journal-daily-digest";
 
@@ -45,6 +46,20 @@ async function initialize() {
         scheduleDigestAlarm();
       }
     });
+  }
+  reconstructRulesOnLoad();
+}
+
+async function reconstructRulesOnLoad() {
+  try {
+    const settings = await getSettings();
+    const result = await reconstructRulesFromJournalFolders(settings);
+    if (!result.skipped && result.created > 0) {
+      console.info("Reconstructed journal rules from existing folders.", result);
+    }
+  } catch (error) {
+    console.warn("Rule reconstruction on load failed.", error);
+    await updateStats({ lastError: error.message || String(error) });
   }
 }
 
@@ -174,6 +189,9 @@ function handleRuntimeMessage(message) {
   }
   if (message?.type === "cancel-digest") {
     return cancelDigest(message.jobId);
+  }
+  if (message?.type === "clear-last-error") {
+    return updateStats({ lastError: "" }).then(() => ({ ok: true }));
   }
   if (message?.type === "accept-pending") {
     return acceptPending(message.pendingKey);

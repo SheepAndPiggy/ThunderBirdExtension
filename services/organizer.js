@@ -1,8 +1,11 @@
-import { deriveSourceKey, classifyMessage } from "./classifier.js";
+import { buildSourceGroupKey, deriveSourceGroupKey, deriveSourceKey, classifyMessage } from "./classifier.js";
 import { ensureJournalFolder, ensureTag } from "./folders.js";
 import { buildMessageContext } from "./messageContent.js";
+import { collectFolderMessages } from "./messageLists.js";
 import { getMessageRecordKey, getState, patchStorage, recordProcessedMessage } from "../shared/storage.js";
-import { sanitizeFolderName } from "../shared/text.js";
+import { extractDomain, sanitizeFolderName } from "../shared/text.js";
+
+const targetFolderMessageCache = new Map();
 
 export async function processIncomingMessage(messageHeader, sourceFolder, settings) {
   const context = await buildMessageContext(messageHeader, settings);
@@ -18,18 +21,54 @@ export async function processIncomingMessage(messageHeader, sourceFolder, settin
     return { status: "blacklisted", sourceKey: source.sourceKey };
   }
 
-  const existingRule = state.journalRules[source.sourceKey];
+  let existingRule = state.journalRules[source.sourceKey];
+  let existingRuleMatchedByGroup = false;
+  if (!existingRule?.enabled) {
+    const heuristicGroupKey = deriveSourceGroupKey(context);
+    existingRule = findRuleBySourceGroup(state.journalRules, heuristicGroupKey);
+    existingRuleMatchedByGroup = Boolean(existingRule?.enabled);
+  }
   if (existingRule?.enabled && !shouldVerifyExistingRuleWithAI(settings)) {
-    const applied = await applyRule(messageHeader, sourceFolder || messageHeader.folder, existingRule, settings);
+    let rule = existingRule;
+    if (existingRuleMatchedByGroup) {
+      const groupClassification = await classifyMessage(context, settings, { existingRule });
+      if (!groupClassification.isJournal || groupClassification.confidence < settings.classificationThreshold) {
+        await rememberPendingClassification(context, {
+          ...groupClassification,
+          sourceKey: source.sourceKey,
+          sourceType: source.sourceType,
+          sourceGroupKey: existingRule.sourceGroupKey || groupClassification.sourceGroupKey,
+          journalName: existingRule.journalName || groupClassification.journalName,
+          folderId: existingRule.folderId || ""
+        });
+        await recordProcessedMessage(messageHeader, {
+          status: "pending",
+          sourceKey: source.sourceKey,
+          journalName: existingRule.journalName,
+          pending: true
+        });
+        return { status: "pending", sourceKey: source.sourceKey, classification: groupClassification };
+      }
+      rule = await createAliasRuleFromGroupMatch({
+        existingRule,
+        messageHeader,
+        sourceFolder: sourceFolder || messageHeader.folder,
+        settings,
+        source,
+        context,
+        classification: groupClassification
+      });
+    }
+    const applied = await applyRule(messageHeader, sourceFolder || messageHeader.folder, rule, settings);
     const status = applied.copyError ? "copy-failed" : "rule-applied";
     await recordProcessedMessage(messageHeader, {
       status,
       sourceKey: source.sourceKey,
-      journalName: existingRule.journalName,
+      journalName: rule.journalName,
       copied: applied.copied,
       targetFolderId: applied.targetFolderId
     });
-    return { status, sourceKey: source.sourceKey, rule: existingRule, copyError: applied.copyError };
+    return { status, sourceKey: source.sourceKey, rule, copyError: applied.copyError };
   }
 
   const classification = await classifyMessage(context, settings, { existingRule });
@@ -60,16 +99,30 @@ export async function processIncomingMessage(messageHeader, sourceFolder, settin
 
   if (existingRule?.enabled) {
     const runtimeRule = mergeRuleWithClassification(existingRule, classification);
-    const applied = await applyRule(messageHeader, sourceFolder || messageHeader.folder, runtimeRule, settings);
+    const rule = existingRuleMatchedByGroup
+      ? await createOrUpdateRule({
+        messageHeader,
+        sourceFolder: sourceFolder || messageHeader.folder,
+        settings,
+        classification: {
+          ...classification,
+          journalName: runtimeRule.journalName,
+          sourceGroupKey: existingRule.sourceGroupKey || classification.sourceGroupKey,
+          folderId: runtimeRule.folderId,
+          createFolderName: runtimeRule.journalName
+        }
+      })
+      : runtimeRule;
+    const applied = await applyRule(messageHeader, sourceFolder || messageHeader.folder, rule, settings);
     const status = applied.copyError ? "copy-failed" : "rule-applied";
     await recordProcessedMessage(messageHeader, {
       status,
       sourceKey: source.sourceKey,
-      journalName: runtimeRule.journalName,
+      journalName: rule.journalName,
       copied: applied.copied,
       targetFolderId: applied.targetFolderId
     });
-    return { status, sourceKey: source.sourceKey, rule: runtimeRule, copyError: applied.copyError };
+    return { status, sourceKey: source.sourceKey, rule, copyError: applied.copyError };
   }
 
   if (!settings.autoCreateRules) {
@@ -115,6 +168,7 @@ export async function markMessageAsJournal(messageHeader, sourceFolder, settings
     journalName: journalName || context.header.subject || "Unknown Journal",
     sourceKey: source.sourceKey,
     sourceType: source.sourceType,
+    sourceGroupKey: deriveSourceGroupKey(context, journalName || context.header.subject || "Unknown Journal"),
     reason: "用户手动标记",
     academicTags: ["手动标记"],
     importance: "medium",
@@ -217,6 +271,10 @@ export async function createOrUpdateRule({ messageHeader, sourceFolder, settings
   const rule = {
     sourceKey: classification.sourceKey,
     sourceType: classification.sourceType,
+    sourceGroupKey: classification.sourceGroupKey || deriveSourceGroupKey(
+      { header: messageHeader || {}, headers: {} },
+      journalName
+    ),
     journalName,
     folderId: folderInfo.journal.id,
     tagKey: tagKeys[tagKeys.length - 1] || "",
@@ -253,6 +311,7 @@ export async function createRuleFromPendingItem(item, settings) {
     confidence: Number(item.confidence) || 1,
     sourceKey: item.sourceKey,
     sourceType: item.sourceType || inferSourceTypeFromKey(item.sourceKey),
+    sourceGroupKey: item.sourceGroupKey || "",
     journalName: item.journalName || item.createFolderName || "Unknown Journal",
     folderId: item.folderId || "",
     createFolderName: item.createFolderName || item.journalName || "",
@@ -279,6 +338,10 @@ export async function createRuleFromPendingItem(item, settings) {
   const rule = {
     sourceKey: classification.sourceKey,
     sourceType: classification.sourceType,
+    sourceGroupKey: classification.sourceGroupKey || deriveSourceGroupKey(
+      { header: item.sourceFolder || {}, headers: {} },
+      journalName
+    ),
     journalName,
     folderId: folderInfo.journal.id,
     tagKey: tagKeys[tagKeys.length - 1] || "",
@@ -393,7 +456,11 @@ export async function applyRule(messageHeader, sourceFolder, rule, settings) {
     }
 
     try {
+      if (await folderAlreadyContainsMessage(rule.folderId, messageHeader)) {
+        return { copied: true, targetFolderId: rule.folderId, skippedCopy: "duplicate-in-target-folder", updateError };
+      }
       await copyWithRetry(messageHeader.id, rule.folderId);
+      rememberTargetFolderMessage(rule.folderId, messageHeader);
       return { copied: true, targetFolderId: rule.folderId, updateError };
     } catch (error) {
       if (isMessageNotFoundError(error)) {
@@ -429,6 +496,68 @@ export async function applyRule(messageHeader, sourceFolder, rule, settings) {
   return { copied: false, updateError };
 }
 
+async function folderAlreadyContainsMessage(folderId, messageHeader) {
+  const key = messageConflictKey(messageHeader);
+  if (!key) {
+    return false;
+  }
+  try {
+    const keys = await getTargetFolderMessageKeys(folderId);
+    return keys.has(key);
+  } catch (error) {
+    console.warn("Unable to inspect target folder before copying; continuing with copy attempt.", {
+      messageId: messageHeader.id,
+      subject: messageHeader.subject,
+      folderId,
+      error
+    });
+    return false;
+  }
+}
+
+async function getTargetFolderMessageKeys(folderId) {
+  if (targetFolderMessageCache.has(folderId)) {
+    return targetFolderMessageCache.get(folderId);
+  }
+
+  const folder = await messenger.folders.get(folderId, false);
+  const messages = await collectFolderMessages(folder);
+  const keys = new Set(messages.map(messageConflictKey).filter(Boolean));
+  targetFolderMessageCache.set(folderId, keys);
+  return keys;
+}
+
+function rememberTargetFolderMessage(folderId, messageHeader) {
+  const key = messageConflictKey(messageHeader);
+  if (!key || !targetFolderMessageCache.has(folderId)) {
+    return;
+  }
+  targetFolderMessageCache.get(folderId).add(key);
+}
+
+function messageConflictKey(messageHeader) {
+  if (messageHeader.headerMessageId) {
+    return `header:${normalizeMessageId(messageHeader.headerMessageId)}`;
+  }
+  const subject = normalizeCompareText(messageHeader.subject);
+  const author = normalizeCompareText(messageHeader.author);
+  const date = normalizeMessageDate(messageHeader.date);
+  return subject && author && date ? `fallback:${subject}|${author}|${date}` : "";
+}
+
+function normalizeMessageId(value) {
+  return String(value || "").trim().replace(/^<|>$/g, "").toLowerCase();
+}
+
+function normalizeCompareText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function normalizeMessageDate(value) {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? String(date.getTime()) : "";
+}
+
 async function resolveTagKeys(rule, settings) {
   const tagKeys = await buildTagKeys(rule.journalName, rule, settings);
   if (!tagKeys.length && rule.tagKeys?.length) {
@@ -449,6 +578,43 @@ function mergeRuleWithClassification(rule, classification) {
     confidence: classification.confidence ?? rule.confidence,
     reason: classification.reason || rule.reason
   };
+}
+
+function findRuleBySourceGroup(journalRules, sourceGroupKey) {
+  if (!sourceGroupKey) {
+    return null;
+  }
+  return Object.values(journalRules || {})
+    .filter((rule) => rule.enabled && ruleSourceGroupKey(rule) === sourceGroupKey)
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0] || null;
+}
+
+function ruleSourceGroupKey(rule) {
+  return rule.sourceGroupKey || buildSourceGroupKey(rule.journalName, extractDomain(rule.sourceKey || ""));
+}
+
+async function createAliasRuleFromGroupMatch({ existingRule, messageHeader, sourceFolder, settings, source, context, classification = {} }) {
+  return createOrUpdateRule({
+    messageHeader,
+    sourceFolder,
+    settings,
+    classification: {
+      isJournal: true,
+      confidence: classification.confidence || existingRule.confidence || 0.9,
+      sourceKey: source.sourceKey,
+      sourceType: source.sourceType,
+      sourceGroupKey: existingRule.sourceGroupKey || classification.sourceGroupKey || deriveSourceGroupKey(context, existingRule.journalName),
+      journalName: existingRule.journalName,
+      folderId: existingRule.folderId,
+      createFolderName: existingRule.journalName,
+      reason: classification.reason
+        ? `${classification.reason}；同一期刊来源组复用`
+        : `同一期刊来源组复用：${existingRule.reason || existingRule.sourceKey}`,
+      academicTags: classification.academicTags || existingRule.academicTags || [],
+      importance: classification.importance || existingRule.importance || "medium",
+      importanceReason: classification.importanceReason || existingRule.importanceReason || ""
+    }
+  });
 }
 
 async function buildTagKeys(journalName, classification, settings) {
@@ -602,6 +768,7 @@ export async function rememberPendingClassification(context, classification) {
         messageId: context.header.id,
         sourceKey: classification.sourceKey,
         sourceType: classification.sourceType,
+        sourceGroupKey: classification.sourceGroupKey || "",
         journalName: classification.journalName,
         folderId: classification.folderId || "",
         createFolderName: classification.createFolderName || "",

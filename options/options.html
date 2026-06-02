@@ -62,7 +62,7 @@
               <option value="openai-compatible">DeepSeek / openai-compatible</option>
             </select>
           </label>
-          <label>API Base URL <input id="aiBaseUrl" type="url" placeholder="https://api.deepseek.com"></label>
+          <label>DeepSeek API Base URL <input id="aiBaseUrl" type="url" value="https://api.deepseek.com" readonly></label>
           <label>默认/兜底模型 <input id="aiModel" type="text" placeholder="deepseek-v4-flash"></label>
           <fieldset class="model-routing">
             <legend>模型路由</legend>
@@ -84,7 +84,7 @@
           <label><input id="allowBodySnippetForAI" type="checkbox"> 允许发送正文片段</label>
           <label>AI 批量分类数量 <input id="aiBatchSize" type="number" min="1" max="50" step="1"></label>
           <label>分类时每封邮件最多发送字符数 <input id="maxCharsPerEmail" type="number" min="300" step="100"></label>
-          <p class="note">当前 manifest 只授权 DeepSeek 域名。勾选远程 AI 后，扫描文件夹会把不在黑名单中的邮件按批次发送到 DeepSeek `/chat/completions`；已有规则只作为文件夹提示，AI 仍会逐封判断是不是期刊推送。默认路由使用 flash 处理高频分类和普通摘要，使用 pro 处理低置信度复核、论文抽取、整体概览和术语解释。默认不发送正文片段，误判较多时可在隐私允许的情况下开启正文片段。该字符数限制只用于分类；生成简报时若允许发送正文片段，会发送推送邮件的完整正文供 AI 抽取论文条目。</p>
+          <p class="note">当前版本只支持 DeepSeek，API Base URL 固定为 https://api.deepseek.com。勾选远程 AI 后，扫描文件夹会把不在黑名单中的邮件按批次发送到 DeepSeek `/chat/completions`；已有规则只作为文件夹提示，AI 仍会逐封判断是不是期刊推送。默认路由使用 flash 处理高频分类，使用 pro 处理低置信度复核、论文抽取、重要论文摘要、整体概览和术语解释。默认不发送正文片段，误判较多时可在隐私允许的情况下开启正文片段。该字符数限制只用于分类；生成简报时必须允许发送正文片段，插件会发送推送邮件的完整正文供 AI 独立抽取论文条目，不再使用本地解析猜测论文；逐篇 AI 摘要只会用于高相关或重要论文。</p>
         </section>
 
         <section>

@@ -25,6 +25,13 @@ export async function ensureAcademicRoot(settings, sourceFolder = null) {
   return ensureFolderPath(parent, [settings.rootFolderName || "学术论文"]);
 }
 
+export async function findAcademicRoot(settings, sourceFolder = null) {
+  const parent = await resolveRootParent(settings, sourceFolder);
+  const rootName = sanitizeFolderName(settings.rootFolderName || "学术论文");
+  const subFolders = await messenger.folders.getSubFolders(parent, false);
+  return subFolders.find((folder) => folder.name === rootName) || null;
+}
+
 export async function ensureFolderPath(destination, segments) {
   let current = destination;
   for (const rawSegment of segments) {

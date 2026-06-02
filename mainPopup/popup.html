@@ -14,7 +14,10 @@
         <div><dt>待确认</dt><dd id="pending">0</dd></div>
         <div><dt>简报</dt><dd id="digestGenerated">0</dd></div>
       </dl>
-      <p id="lastError" class="error"></p>
+      <div id="error-row" class="error-row" hidden>
+        <p id="lastError" class="error"></p>
+        <button id="clear-error" class="secondary" type="button">清除错误</button>
+      </div>
       <label class="date-row">简报日期 <input id="digest-date" type="date"></label>
       <div class="actions">
         <button id="open-options" type="button">打开设置</button>

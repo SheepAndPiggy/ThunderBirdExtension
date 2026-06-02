@@ -61,7 +61,7 @@ function fillSettings(settings) {
   setValue("digestFolderName", settings.digestFolderName);
   setChecked("generateEmptyDigest", settings.generateEmptyDigest);
   setValue("aiProvider", settings.aiProvider);
-  setValue("aiBaseUrl", settings.aiBaseUrl || DEFAULT_SETTINGS.aiBaseUrl);
+  setValue("aiBaseUrl", DEFAULT_SETTINGS.aiBaseUrl);
   setValue("aiModel", settings.aiModel || DEFAULT_AI_MODEL_ROUTING.default);
   fillAIRouting(settings.aiModelRouting || {});
   setValue("aiApiKey", settings.aiApiKey);
@@ -107,7 +107,7 @@ async function saveSettings(event) {
       digestTargetFolderId: getValue("digestTargetFolderId"),
       generateEmptyDigest: getChecked("generateEmptyDigest"),
       aiProvider: getValue("aiProvider") || DEFAULT_SETTINGS.aiProvider,
-      aiBaseUrl: getValue("aiBaseUrl") || DEFAULT_SETTINGS.aiBaseUrl,
+      aiBaseUrl: DEFAULT_SETTINGS.aiBaseUrl,
       aiModel: getValue("aiModel") || DEFAULT_AI_MODEL_ROUTING.default,
       aiModelRouting: readAIRouting(),
       aiApiKey: getValue("aiApiKey"),
@@ -219,6 +219,7 @@ function renderRuleSource(rule) {
   return `<div class="rule-source">
     <label><input type="checkbox" data-action="toggle-rule" data-key="${escapeHtml(rule.sourceKey)}" ${rule.enabled ? "checked" : ""}> 启用</label>
     <code>${escapeHtml(rule.sourceKey)}</code>
+    ${rule.sourceGroupKey ? `<div class="reason">来源组：<code>${escapeHtml(rule.sourceGroupKey)}</code></div>` : ""}
     <span class="pill">${escapeHtml(String(rule.confidence ?? "-"))}</span>
     <div class="reason">${escapeHtml(rule.reason || "")}</div>
     <div class="inline-actions">
